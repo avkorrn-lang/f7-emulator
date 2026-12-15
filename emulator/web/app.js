@@ -1,16 +1,31 @@
 'use strict';
-/* Эмулятор Ф7: логика интерфейса. */
+/* Эмулятор Ф7: логика интерфейса.
+
+Простое правило правки: кликнул по ячейке отчёта — увидел происхождение;
+кнопка «Править привязку» открывает исходник КАК В EXCEL; клик по ячейке
+исходника — инструмент сам предлагает правку; применяется ко всем МО сразу.
+*/
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmtNum = v => (typeof v === 'number' ? (Math.round(v * 100) / 100).toLocaleString('ru-RU') : v);
 
+function colLetter(i) {
+  let s = '';
+  i += 1;
+  while (i > 0) {
+    const r = (i - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    i = Math.floor((i - 1) / 26);
+  }
+  return s;
+}
+
 let STATE = null;      // /api/state
 let GRIDS = {};        // key -> {grid, error, ...}
 let CUR_REPORT = null;
 let CUR_CELL = null;   // params текущей выбранной ячейки
-let LAST_TREE = null;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -90,7 +105,6 @@ async function recalcAll() {
     ? `Готово с ошибками: ${errs.map(([k]) => k).join(', ')} — ${errs[0][1].error}`
     : `Готово: ${Object.keys(GRIDS).length} отчётов, профиль «${r.profile}»`,
     errs.length > 0);
-  // обновить delta-кнопку
   STATE = await api('/api/state');
   fillHeader();
 }
@@ -135,7 +149,6 @@ function renderReport(key) {
   if (g.type === 'таблица') renderTable(g.grid, box);
   else if (g.type === 'свод') renderPivot(g.grid, box);
   else if (g.type === 'шаблон') renderZab(g.grid, box);
-  if (CUR_CELL && CUR_CELL.key === key) highlightCell();
   const skip = g.skipped_total ? `, пропущено файлов: ${g.skipped_total}` : '';
   $('reportMeta').innerHTML =
     `файл: <b>${esc(g.file || '—')}</b>${skip} — ` +
@@ -277,15 +290,7 @@ function renderZab(grid, box) {
   box.appendChild(t);
 }
 
-function highlightCell() {
-  // подсветка последней выбранной ячейки после перерисовки
-  if (!CUR_CELL) return;
-  const { key } = CUR_CELL;
-  if (key !== CUR_REPORT) return;
-  // для простоты: не восстанавливаем точную ячейку после перерисовки
-}
-
-/* ================= происхождение ================= */
+/* ================= происхождение ячейки ================= */
 
 async function showLineage(params) {
   CUR_CELL = params;
@@ -300,15 +305,33 @@ async function showLineage(params) {
     $('nodeDetails').innerHTML = '';
     return;
   }
-  LAST_TREE = r.tree;
-  window._lastTree = r.tree;
-  const val = r.tree.value;
+  const tree = r.tree;
+  window._lastTree = tree;
+  const val = tree.value;
+
+  // маски, участвующие в этой ячейке -> кнопки правки сразу под заголовком
+  const edits = {};
+  (function walk(n) {
+    if (n.edit && n.edit.source)
+      edits[n.edit.source] = n.edit.field || edits[n.edit.source];
+    (n.children || []).forEach(walk);
+  })(tree);
+  const chips = Object.keys(edits).map(m =>
+    `<button class="primary btn-edit" data-mask="${esc(m)}" data-field="${esc(edits[m] || '')}"
+      title="Открыть исходник и поправить, откуда берутся данные (для всех МО)">
+      Править «${esc(m)}»</button>`).join('');
+
   $('cellHead').innerHTML =
-    `<b>${esc(r.tree.label)}</b>` +
-    (val !== null && val !== undefined ? ` = <b>${esc(val)}</b>` : '');
-  renderGraph($('graph'), r.tree, showNode);
+    `<b>${esc(tree.label)}</b>` +
+    (val !== null && val !== undefined ? ` = <b>${esc(val)}</b>` : '') +
+    (chips ? `<div class="chips">${chips}</div>` : '');
+  for (const b of $('cellHead').querySelectorAll('.btn-edit')) {
+    b.onclick = () => openBinding(b.dataset.mask, b.dataset.field);
+  }
+
+  renderGraph($('graph'), tree, showNode);
   renderLegend($('legend'));
-  showNode(r.tree);
+  showNode(tree);
 }
 
 function showNode(n) {
@@ -325,78 +348,76 @@ function showNode(n) {
     html += '</table>';
   }
   if (n.edit && n.edit.source) {
-    html += `<button class="primary btn-edit" onclick="openBinding('${esc(n.edit.source)}')">Изменить привязку «${esc(n.edit.source)}»</button>`;
+    html += `<button class="primary btn-edit" onclick="openBinding('${esc(n.edit.source)}','${esc(n.edit.field || '')}')">Править «${esc(n.edit.source)}»</button>`;
   }
   d.innerHTML = html;
 }
 window.openBinding = openBinding;
 
-/* ================= редактор привязок ================= */
+/* ================= редактор привязок (как в Excel) ================= */
 
-async function openBinding(maskName) {
+function describeMask(m) {
+  const parts = [];
+  if (m['лист']) parts.push(`лист «${esc(m['лист'])}»`);
+  const loc = m['строка'];
+  if (loc && loc['тип'] === 'по_полям')
+    parts.push(`строка по колонкам ${(loc['колонки'] || []).map(colLetter).join(',')} = [${(loc['значения'] || []).map(v => `«${esc(v)}»`).join(', ')}]`);
+  if (loc && loc['тип'] === 'якорь_строк')
+    parts.push(`строка по якорю «${esc((loc['значения'] || [])[0])}» + смещение`);
+  if (m['режим']) parts.push(`режим: ${esc(m['режим'])}`);
+  const cols = Object.entries(m['колонки'] || {})
+    .map(([k, v]) => `«${esc(k)}» из колонки ${colLetter(typeof v === 'object' ? v['колонка'] : v)}`).join(', ');
+  if (cols) parts.push(`значения: ${cols}`);
+  return parts.join('; ') || '—';
+}
+
+async function openBinding(maskName, fieldName) {
   if (!maskName || !STATE) return;
-  // контекст маски из сервера
   const files = await api('/api/files');
   if (files.error) { toast(files.error, true); return; }
   const mc = await api('/api/mask?name=' + encodeURIComponent(maskName));
   if (!mc.mask) { toast(mc.error || 'маска не найдена', true); return; }
-  const mask = mc.mask;
+  let mask = mc.mask;
 
-  const title = `Привязка источника «${maskName}»`;
-  const body = $('modalBody');
-  const act = $('modalActions');
-  $('modalTitle').textContent = title;
-  body.innerHTML = `
-    <div class="steps">
-      <div class="step"><h4>1. Исходник</h4>
-        <select id="bindFile" style="max-width:260px"></select>
-        <select id="bindSheet"></select>
-      </div>
-      <div class="step"><h4>2. Что назначить кликом</h4>
-        <div class="fm">
-          <label>Действие
-            <select id="bindMode">
-              <option value="row">строку данных (ключи строки)</option>
-              <option value="column">колонку значения поля</option>
-              <option value="sheet">лист чтения</option>
-              ${mask['режим'] === 'строки_по_списку' ? '<option value="names">строку в список названий</option>' : ''}
-            </select>
-          </label>
-          <label id="bindFieldRow">поле маски
-            <select id="bindField"></select>
-          </label>
-        </div>
-      </div>
-      <div class="step"><h4>Как сейчас привязано</h4>
-        <div id="maskNow" style="font-size:12px;color:#66707d"></div>
-      </div>
+  const fields = Object.keys(mask['колонки'] || {});
+  let selField = fieldName && fields.includes(fieldName) ? fieldName
+    : (fields[0] || null);
+
+  $('modalTitle').textContent = `Правка привязки «${maskName}»`;
+  $('modalBody').innerHTML = `
+    <div class="bind-now"><b>Как сейчас:</b> <span id="bindNow"></span></div>
+    <div class="bind-controls">
+      <select id="bindFile" title="файл МО для примера"></select>
+      <select id="bindSheet" title="лист"></select>
+      ${fields.length > 1
+        ? `<select id="bindField" title="поле, чью колонку значений меняем"></select>`
+        : ''}
     </div>
+    <div class="field-note">Файл берём один для примера — <b>правка применяется
+      ко всем файлам МО сразу</b>. Кликните в таблице по ячейке, откуда надо
+      брать данные — инструмент сам предложит правку.</div>
     <div class="srcgrid"><div class="scroll" id="srcGrid">загрузка…</div></div>
-    <div id="bindProposal"></div>
-  `;
-  act.innerHTML = '';
+    <div id="bindProposal"></div>`;
+  $('modalActions').innerHTML = '<button class="ghost" id="bindClose">Закрыть</button>';
   $('modal').classList.remove('hidden');
+  $('bindClose').onclick = () => $('modal').classList.add('hidden');
 
-  const renderMaskNow = () => {
-    const m = mask;
-    let s = '';
-    if (m['лист']) s += `лист: <b>${esc(m['лист'])}</b>; `;
-    if (m['строка']) s += `ключи: колонки ${esc(m['строка']['колонки'])} = ${esc(m['строка']['значения'])}; `;
-    if (m['режим']) s += `режим: ${esc(m['режим'])}; `;
-    const cols = Object.entries(m['колонки'] || {})
-      .map(([k, v]) => `${esc(k)}→${esc(v)}`).join(', ');
-    if (cols) s += `колонки: ${cols}`;
-    $('maskNow').innerHTML = s || '—';
-  };
-  renderMaskNow();
+  function renderNow() {
+    $('bindNow').innerHTML = describeMask(mask);
+  }
+  renderNow();
 
-  // поля маски для выбора колонки
-  const fsel = $('bindField');
-  fsel.innerHTML = '';
-  for (const k of Object.keys(mask['колонки'] || {})) {
-    const o = document.createElement('option');
-    o.value = k; o.textContent = k;
-    fsel.appendChild(o);
+  // поле, чью колонку меняем
+  if (fields.length > 1) {
+    const fsel = $('bindField');
+    fsel.innerHTML = '';
+    for (const k of fields) {
+      const o = document.createElement('option');
+      o.value = k; o.textContent = 'поле: ' + k;
+      fsel.appendChild(o);
+    }
+    if (selField) fsel.value = selField;
+    fsel.onchange = () => { selField = fsel.value; paintGrid(); };
   }
 
   const fs = $('bindFile');
@@ -406,7 +427,13 @@ async function openBinding(maskName) {
     o.value = f; o.textContent = f;
     fs.appendChild(o);
   }
-  // предвыбор файла: если в графе был узел файла — не знаем; берём первый
+  const remembered = localStorage.getItem('emu.file');
+  if (remembered && files.files.includes(remembered)) fs.value = remembered;
+  fs.onchange = async () => {
+    localStorage.setItem('emu.file', fs.value);
+    curSheet = null;
+    await loadSheet();
+  };
 
   let curSheet = null;
   let curGrid = null;
@@ -424,144 +451,154 @@ async function openBinding(maskName) {
       ss.appendChild(o);
     }
     if (curSheet && sh.sheets.includes(curSheet)) ss.value = curSheet;
+    else if (mask['лист'] && sh.sheets.includes(mask['лист'])) {
+      curSheet = mask['лист']; ss.value = curSheet;
+    }
     curSheet = sh.sheet;
     curGrid = sh.grid;
-    renderSrcGrid();
+    paintGrid();
   }
 
-  function renderSrcGrid() {
+  $('bindSheet').onchange = async () => {
+    curSheet = $('bindSheet').value;
+    await loadSheet();
+  };
+
+  function paintGrid() {
     const g = curGrid;
-    const modeSel = $('bindMode');
     const div = $('srcGrid');
     if (!g || g.error) { div.innerHTML = esc((g && g.error) || 'пусто'); return; }
+    const nCols = Math.max(g.total_cols || 0, 12);
+    const nColsShow = Math.min(nCols, g.rows[0] ? g.rows[0].length : 12);
     const t = document.createElement('table');
+    t.className = 'excel';
+
+    // шапка: пустой угол + A, B, C…
     const trh = document.createElement('tr');
-    const th0 = document.createElement('th');
-    th0.className = 'rownum';
-    th0.textContent = '↓строка';
-    trh.appendChild(th0);
-    const L = 'ABCDEFGHIJKLMNOP';
-    const mode = modeSel.value;
-    const field = $('bindField').value;
-    const mask2 = mask;
-    const keyCols = (mask2['строка'] || {})['колонки'] || [];
-    for (let c = 0; c < (g.rows[0] || []).length; c++) {
-      const th = document.createElement('th');
-      th.textContent = L[c] || c;
-      trh.appendChild(th);
-    }
+    trh.appendChild(Object.assign(document.createElement('th'),
+      { className: 'corner' }));
+    for (let c = 0; c < nColsShow; c++)
+      trh.appendChild(Object.assign(document.createElement('th'),
+        { textContent: colLetter(c) }));
     t.appendChild(trh);
+
+    // подсветки текущей привязки
+    const keyCols = (mask['строка'] || {})['колонки'] || [];
+    const valCols = Object.entries(mask['колонки'] || {})
+      .filter(([k]) => !selField || k === selField || Object.keys(mask['колонки']).length === 1)
+      .map(([k, v]) => ({ f: k, c: typeof v === 'object' ? v['колонка'] : v }));
+
     g.rows.forEach((row, i) => {
       const tr = document.createElement('tr');
-      const td0 = document.createElement('td');
-      td0.className = 'rownum';
-      td0.textContent = i + 1;
-      tr.appendChild(td0);
+      tr.appendChild(Object.assign(document.createElement('td'),
+        { className: 'rownum', textContent: i + 1 }));
       row.forEach((v, c) => {
         const td = document.createElement('td');
         td.className = 'cellv';
         td.textContent = v;
-        td.title = `${L[c] || c}${i + 1}`;
-        if (mode === 'row' && keyCols.includes(c)) td.classList.add('key');
+        if (keyCols.includes(c)) td.classList.add('key');
+        for (const vc of valCols)
+          if (vc.c === c) { td.classList.add('valcol'); td.title = 'поле «' + vc.f + '»'; }
+        td.onclick = () => {
+          t.querySelectorAll('td.hl').forEach(x => x.classList.remove('hl'));
+          td.classList.add('hl');
+          propose(i, c);
+        };
         tr.appendChild(td);
       });
       t.appendChild(tr);
     });
     div.innerHTML = '';
     div.appendChild(t);
-
-    // клики
-    div.querySelectorAll('td.rownum').forEach((td, i) => {
-      td.onclick = () => {
-        const mode = modeSel.value;
-        if (mode === 'row') propose(i, null);
-        else if (mode === 'names') propose(i, null);
-      };
-    });
-    div.querySelectorAll('td.cellv').forEach(td => {
-      td.onclick = () => {
-        const mode = modeSel.value;
-        const rIdx = Array.prototype.indexOf.call(td.parentElement.children, td) - 1;
-        const cIdx = Array.prototype.indexOf.call(td.parentElement.children, td) - 1;
-        if (mode === 'column') propose(null, cIdx);
-        else if (mode === 'row') {
-          // клик по ячейке в режиме строки: подсказываем номер строки
-          propose(rIdx, null);
-        }
-      };
-    });
+    if (g.total_rows > g.rows.length)
+      div.insertAdjacentHTML('beforeend',
+        `<div class="field-note">показаны первые ${g.rows.length} из ${g.total_rows} строк</div>`);
   }
 
   async function propose(rowIdx, colIdx) {
-    const mode = $('bindMode').value;
-    const field = $('bindField').value;
-    const req = {
-      mask: maskName,
-      file: fs.value,
-      sheet: curSheet,
-      mode,
-      row: rowIdx,
-      col: colIdx,
-      field,
-    };
-    const r = await post('/api/bind/propose', req);
     const p = $('bindProposal');
+    p.innerHTML = '<div class="field-note">думаю…</div>';
+    const r = await post('/api/bind/propose', {
+      mask: maskName, file: fs.value, sheet: curSheet,
+      row: rowIdx, col: colIdx, field: selField,
+    });
     if (r.error) {
       p.innerHTML = `<div class="badge-err">${esc(r.error)}</div>`;
       return;
     }
-    const pr = r.proposal;
-    let html = `<div class="pill"><b>${esc(pr.target)}</b> ${esc(pr.desc)}</div>`;
-    if (r.trial) {
-      if (r.trial.error) html += `<div class="badge-err">проба: ${esc(r.trial.error)}</div>`;
-      else {
-        const tv = r.trial.value !== undefined
-          ? `значение = <b>${esc(r.trial.value)}</b> (строка ${r.trial.row + 1})`
-          : `строк кодов: ${r.trial.count}, примеры: ${esc(JSON.stringify(r.trial['примеры'] || []))}`;
-        html += `<div class="badge-ok">проба реальным движком: ${tv}</div>`;
-      }
-    }
-    html += `<div class="field-note">Запишется в профиль «${esc(STATE.profile)}» (дельта):</div>
-      <pre class="delta-pre">${esc(JSON.stringify(r.patch, null, 2))}</pre>
-      <div class="row" style="display:flex;gap:10px;margin-top:8px">
-        <button class="primary" id="btnDoApply">Применить и пересчитать</button>
-        <button class="ghost" id="btnNoApply">Не применять</button>
-      </div>`;
-    p.innerHTML = html;
-    $('btnNoApply').onclick = () => { p.innerHTML = ''; };
-    $('btnDoApply').onclick = async () => {
-      const rr = await post('/api/bind/apply', { patch: r.patch, profile: STATE.profile });
-      if (rr.error || !rr.ok) { toast(rr.error || 'не применилось', true); return; }
-      GRIDS = {};
-      for (const [k, g] of Object.entries(rr.grids || {})) GRIDS[k] = g;
-      STATE = await api('/api/state');
-      fillHeader();
-      renderTabs();
-      renderReport(CUR_REPORT);
-      // повторно показать происхождение той же ячейки
-      if (CUR_CELL) await showLineage(CUR_CELL);
-      $('modal').classList.add('hidden');
-      toast('Профиль обновлён, отчёты пересчитаны');
+    const titles = {
+      'строка': 'Строка данных — читать эту строку',
+      'колонка': `Колонка значения${selField ? ` «${selField}»` : ''} — брать из этой колонки`,
+      'лист': 'Лист чтения — этот лист',
+      'названия': 'Название — добавить в список строк',
     };
-  }
-
-  fs.onchange = async () => { curSheet = null; await loadSheet(); };
-  $('bindSheet').onchange = async () => {
-    curSheet = $('bindSheet').value;
-    if ($('bindMode').value === 'sheet') await proposeSheetNow();
-    await loadSheet();
-  };
-  $('bindMode').onchange = () => renderSrcGrid();
-  $('bindField').onchange = () => renderSrcGrid();
-  $('bindFieldRow').style.display = '';
-
-  async function proposeSheetNow() {
-    const r = await post('/api/bind/propose', {
-      mask: maskName, file: fs.value, sheet: curSheet, mode: 'sheet'
+    let html = `<div class="prop-head">ячейка <b>${esc(r['адрес'])}</b>` +
+      (r['примечание'] ? `, ${esc(r['примечание'])}` : '') + '</div>';
+    if (!r['предложения'].length)
+      html += '<div class="field-note">сюда ничего назначить нельзя</div>';
+    r['предложения'].forEach((pr, idx) => {
+      let trial = '';
+      if (pr.trial) {
+        if (pr.trial.error) trial = `<div class="badge-err">проба: ${esc(pr.trial.error)}</div>`;
+        else if (pr.trial.value !== undefined)
+          trial = `<div class="badge-ok">проба реальным движком: значение = <b>${esc(pr.trial.value)}</b></div>`;
+        else if (pr.trial['найдена_строка'] !== undefined)
+          trial = `<div class="badge-ok">проба: строка найдётся (№ ${pr.trial['найдена_строка']})</div>`;
+        else
+          trial = `<div class="badge-ok">проба: ок</div>`;
+      }
+      html += `<div class="prop-card">
+        <div class="prop-title">${esc(titles[pr.kind] || pr.kind)}</div>
+        <div class="prop-desc">${esc(pr.desc)}</div>
+        ${trial}
+        <button class="primary" data-i="${idx}">Применить ко всем МО</button>
+      </div>`;
     });
-    if (!r.error) showProposal(r);
+    p.innerHTML = html;
+    p.querySelectorAll('button.primary').forEach(b => {
+      b.onclick = () => {
+        const pr = r['предложения'][+b.dataset.i];
+        applyPatch(pr['patch_full'], pr);
+      };
+    });
   }
-  function showProposal(r) { /* упрощённо: используем ту же панель */ }
+
+  async function applyPatch(patch, pr) {
+    // базу не трогаем: сначала спросим имя профиля-наследника
+    const cur = (STATE.profiles || []).find(p => p['имя'] === STATE.profile);
+    const isInherited = cur && cur['база'] && cur['база'] !== '-';
+    if (!isInherited) {
+      const name = await askProfileName();
+      if (!name) return;
+      const cr = await post('/api/profiles/create', {
+        name, base: STATE.profile,
+        'описание': pr ? 'правки эмулятора' : '',
+      });
+      if (cr.error) { toast(cr.error, true); return; }
+      await doApply(patch, name);
+      return;
+    }
+    await doApply(patch, STATE.profile);
+  }
+
+  async function doApply(patch, profile) {
+    const rr = await post('/api/bind/apply', { patch, profile });
+    if (rr.error || !rr.ok) { toast(rr.error || 'не применилось', true); return; }
+    GRIDS = {};
+    for (const [k, g] of Object.entries(rr.grids || {})) GRIDS[k] = g;
+    STATE = await api('/api/state');
+    fillHeader();
+    renderTabs();
+    renderReport(CUR_REPORT);
+    const errs = Object.entries(GRIDS).filter(([, g]) => g.error);
+    status(errs.length
+      ? `Пересчитано с ошибками: ${errs.map(([k]) => k).join(', ')} — ${errs[0][1].error}`
+      : `Пересчитано: ${Object.keys(GRIDS).length} отчётов, профиль «${profile}»`,
+      errs.length > 0);
+    if (CUR_CELL) await showLineage(CUR_CELL);
+    $('modal').classList.add('hidden');
+    toast('Профиль «' + profile + '» обновлён, отчёты пересчитаны');
+  }
 
   await loadSheet();
   closeModalHook();
@@ -573,14 +610,33 @@ function closeModalHook() {
   };
 }
 
-/* ================= профиль: создание, дельта, откат ================= */
+/* имя профиля-наследника при первой правке базы */
+function askProfileName() {
+  return new Promise(resolve => {
+    $('modalTitle').textContent = 'Название нового профиля';
+    $('modalBody').innerHTML = `
+      <div class="field-note">Базовый профиль нельзя портить. Правки сохранятся
+      в новый профиль-наследник (файл profiles/&lt;имя&gt;.json рядом с программой).</div>
+      <div class="fm"><label>Название профиля
+        <input id="npName" placeholder="например, Ф7-2027-правки">
+      </label></div>`;
+    $('modalActions').innerHTML = `
+      <button class="primary" id="npOk">Создать и применить</button>
+      <button class="ghost" id="npCancel">Отмена</button>`;
+    $('npOk').onclick = () => resolve($('npName').value.trim() || null);
+    $('npCancel').onclick = () => resolve(null);
+    $('npName').focus();
+  });
+}
+
+/* ================= профиль: дельта, откат ================= */
 
 async function dlgNewProfile() {
   $('modalTitle').textContent = 'Новый профиль (наследник)';
   $('modalBody').innerHTML = `
     <div class="fm">
-      <label>Имя профиля (латиница/кириллица, без .json)
-        <input id="npName" placeholder="например, Ф7-2027-зно-правки">
+      <label>Имя профиля
+        <input id="npName" placeholder="например, Ф7-2027-правки">
       </label>
       <label>Наследует
         <select id="npBase"></select>
@@ -588,8 +644,6 @@ async function dlgNewProfile() {
       <label>Описание
         <input id="npDesc" placeholder="что изменено">
       </label>
-      <div class="field-note">Правки эмулятора пишутся в новый файл, база не
-      меняется. Файл появится рядом с exe: profiles/&lt;имя&gt;.json</div>
     </div>`;
   $('modalActions').innerHTML = `
     <button class="primary" id="npOk">Создать</button>
@@ -600,6 +654,7 @@ async function dlgNewProfile() {
     o.value = p['имя']; o.textContent = p['имя'];
     sel.appendChild(o);
   }
+  if (STATE.profile) sel.value = STATE.profile;
   $('modal').classList.remove('hidden');
   $('npCancel').onclick = () => $('modal').classList.add('hidden');
   $('npOk').onclick = async () => {
@@ -719,6 +774,7 @@ $('selProfile').onchange = async () => {
 $('btnNewProfile').onclick = dlgNewProfile;
 $('btnDelta').onclick = dlgDelta;
 $('btnUndo').onclick = doUndo;
+$('btnGraphZoom').onclick = toggleGraphMode;
 $('btnPickCurrent').onclick = () => dlgFolder('current');
 $('btnPickYearly').onclick = () => dlgFolder('yearly');
 $('btnFolder').onclick = () => post('/api/open', {});

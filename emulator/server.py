@@ -251,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                     EMU.conv.cleanup()
                     EMU.conv = None
                     EMU.conv_key = None
-            state.save_settings(EMU.settings)
+                state.save_settings(EMU.settings)
         self._json({'ok': True})
 
     def _grids_payload(self):
@@ -344,6 +344,11 @@ class Handler(BaseHTTPRequestHandler):
                     'grid': grid, 'file': fname})
 
     def api_propose(self, b):
+        """ОДНО предложение на клик по ячейке исходника (как в Excel).
+
+        body: {mask, file, sheet, row, col, field}. Сервер сам собирает
+        список вариантов (строка/колонка/лист/название) с пробами движка.
+        """
         mask_name = b.get('mask')
         if not EMU.resolved or mask_name not in EMU.resolved['исходники']:
             self._json({'error': 'маска %r не найдена' % mask_name}, 400)
@@ -355,61 +360,22 @@ class Handler(BaseHTTPRequestHandler):
         if b.get('file') and not os.path.isfile(path) and yearly and \
                 os.path.isfile(os.path.join(yearly, b.get('file') or '')):
             path = os.path.join(yearly, b.get('file') or '')
+        if not b.get('file') or not os.path.isfile(path):
+            self._json({'error': 'файл исходника не найден'}, 400)
+            return
         sheet = b.get('sheet') or mask.get('лист')
-        mode = b.get('mode')
-        if mode == 'sheet':
-            prop, err = bindings.propose_sheet(mask, sheet)
-        elif mode == 'row':
-            if not b.get('file') or not os.path.isfile(path):
-                self._json({'error': 'файл исходника не найден'}, 400)
-                return
-            prop, err = bindings.propose_row(mask, path, sheet,
-                                            int(b.get('row', 0)),
-                                            b.get('key_cols'))
-        elif mode == 'column':
-            if not b.get('file') or not os.path.isfile(path):
-                self._json({'error': 'файл исходника не найден'}, 400)
-                return
-            prop, err = bindings.propose_column(mask, b.get('field'),
-                                                int(b.get('col', 0)))
-        elif mode == 'names':
-            if not b.get('file') or not os.path.isfile(path):
-                self._json({'error': 'файл исходника не найден'}, 400)
-                return
-            prop, err = bindings.propose_names(mask, int(b.get('row', 0)),
-                                               path, sheet)
-        else:
-            self._json({'error': 'неизвестный режим'}, 400)
-            return
-        if err:
-            self._json({'error': err}, 400)
-            return
-        # пробное чтение реальным движком — по НОВОЙ (патченной) маске
-        import copy as _copy
-        from core.profile import deep_merge as _dm
-        mask_new = _dm(_copy.deepcopy(mask), prop['patch'])
-        trial = None
         try:
-            if not b.get('file') or not os.path.isfile(path):
-                trial = None
-            elif mask_new.get('режим') == 'все_строки':
-                trial = bindings.trial_code_read(mask_new, path, sheet,
-                                                 b.get('field') or 'код')
-            elif b.get('field'):
-                trial = bindings.trial_read(mask_new, path, sheet,
-                                            b.get('field'))
-            elif mode == 'row' and mask_new.get('строка'):
-                # проба: найдётся ли строка по новым ключам
-                from core.source_reader import SourceFile as _SF
-                _sf = _SF(path)
-                _ri = _sf.find_row(sheet, mask_new['строка'])
-                trial = {'row': _ri} if _ri is not None else {
-                    'error': 'строка по новым ключам НЕ найдена — будет 0'}
+            out = bindings.propose_cell(mask, path, sheet,
+                                        int(b.get('row', 0)),
+                                        int(b.get('col', 0)),
+                                        b.get('field'))
         except Exception as e:
-            trial = {'error': str(e)}
-        patch = {'исходники': {mask_name: prop['patch']}}
-        self._json({'proposal': prop, 'patch': patch, 'trial': trial,
-                    'mask': bindings.mask_context(EMU.resolved, mask_name)})
+            self._json({'error': '%s: %s' % (type(e).__name__, e)}, 400)
+            return
+        for pr in out.get('предложения', []):
+            pr['patch_full'] = {'исходники': {mask_name: pr['patch']}}
+        out['mask'] = bindings.mask_context(EMU.resolved, mask_name)
+        self._json(out)
 
     def api_apply(self, b):
         patch = b.get('patch') or {}

@@ -18,30 +18,37 @@ from core.source_reader import SourceFile, SourceError
 from core.numbers import parse_number
 
 
-def _cell_str(v):
+def _disp(v):
+    """Показать значение ячейки как в Excel (52.0 -> 52, NaN -> '')."""
     if v is None:
         return ''
+    if isinstance(v, float):
+        if v != v:                       # NaN
+            return ''
+        if v == int(v) and abs(v) < 1e15:
+            return str(int(v))
     s = str(v).strip()
     return '' if s.lower() == 'nan' else s
 
 
-def read_sheet_grid(path, sheet, max_rows=80, max_cols=14):
-    """Сетка листа исходника для показа/кликов (raw-значения)."""
+def read_sheet_grid(path, sheet, max_rows=200, max_cols=40):
+    """Сетка листа исходника «как в Excel»: 1:1, с пустыми строками/колонками.
+
+    rows[i][j] — значение ячейки (строкой, числа без хвоста .0).
+    Плюс total_rows/total_cols всего листа.
+    """
     import pandas as pd
     try:
-        df = pd.read_excel(path, sheet_name=sheet, header=None,
-                           dtype=str).astype(str)
-        df = df.apply(lambda x: x.str.strip())
+        df = pd.read_excel(path, sheet_name=sheet, header=None)
     except Exception as e:
         return {'error': 'лист не читается: %s' % e}
     rows = []
     for i in range(min(len(df), max_rows)):
-        row = [_cell_str(v) for v in df.iloc[i, :max_cols].tolist()]
-        # расширяем до max_cols
+        row = [_disp(v) for v in df.iloc[i, :max_cols].tolist()]
         row += [''] * (max_cols - len(row))
         rows.append(row)
-    ncols = df.shape[1]
-    return {'rows': rows, 'total_rows': len(df), 'total_cols': ncols}
+    return {'rows': rows, 'total_rows': len(df),
+            'total_cols': df.shape[1]}
 
 
 def sheets_of(path):
@@ -66,11 +73,7 @@ def find_file(folder, raw_name):
 # ==================== предложения ====================
 
 def propose_row(mask_cfg, path, sheet, row_idx, key_cols=None):
-    """Новые значения ключей строки по кликнутой строке.
-
-    key_cols: колонки ключей (если юзер их задал), иначе текущие из маски.
-    Возвращает (описание, патч) или (None, ошибка).
-    """
+    """Ключи строки из кликнутой строки: колонки текущие, значения — новые."""
     loc = mask_cfg.get('строка')
     if not loc or loc.get('тип') not in ('по_полям', 'якорь_строк'):
         return None, 'у источника нет строки-локатора (по_полям/якорь)'
@@ -84,18 +87,13 @@ def propose_row(mask_cfg, path, sheet, row_idx, key_cols=None):
         values = []
         for c in key_cols:
             v = df.iat[row_idx, c] if c < df.shape[1] else None
-            values.append(_cell_str(v))
+            values.append(_disp(v))
     except Exception as e:
         return None, 'лист не читается: %s' % e
-    if loc.get('тип') == 'якорь_строк':
-        target = 'строка.значения (якорь)'
-        patch = {'строка': {'колонки': key_cols, 'значения': values}}
-    else:
-        target = 'строка.значения (по полям)'
-        patch = {'строка': {'колонки': key_cols, 'значения': values}}
-    desc = ('ключи строки %d: колонки %s = %s'
-            % (row_idx + 1, key_cols, values))
-    return {'desc': desc, 'target': target, 'patch': patch,
+    patch = {'строка': {'колонки': list(key_cols), 'значения': values}}
+    desc = ('ключи строки: колонки %s = %s'
+            % ([col_letter(c) for c in key_cols], values))
+    return {'desc': desc, 'target': 'строка.значения', 'patch': patch,
             'values': values}, None
 
 
@@ -104,9 +102,7 @@ def propose_column(mask_cfg, field_name, col_idx):
     if field_name not in mask_cfg.get('колонки', {}):
         return None, 'у маски нет поля %r' % field_name
     patch = {'колонки': {field_name: {'колонка': int(col_idx)}}}
-    letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
-    desc = 'колонка поля «%s»: %s (индекс %d)' % (
-        field_name, col_letter(col_idx), col_idx)
+    desc = 'колонка поля «%s»: %s' % (field_name, col_letter(col_idx))
     return {'desc': desc, 'target': 'колонки.%s.колонка' % field_name,
             'patch': patch}, None
 
@@ -115,6 +111,89 @@ def propose_sheet(mask_cfg, sheet):
     patch = {'лист': sheet}
     return {'desc': 'лист чтения: «%s»' % sheet, 'target': 'лист',
             'patch': patch}, None
+
+
+def propose_cell(mask_cfg, path, sheet, row_idx, col_idx, field_name=None):
+    """ЕДИНСТВЕННАЯ логика выбора: клик по ячейке -> список предложений.
+
+    Юзер кликает в сетке исходника (как в Excel). Мы сами понимаем, что
+    можно поправить, и предлагаем кнопками:
+      - «читать строку данных отсюда»   (ключи строки = эта строка);
+      - «брать значение из этой колонки» (для выбранного поля);
+      - «смена листа»                    (клик на другом листе);
+      - «добавить название в список»     (режим строки_по_списку).
+    В каждое предложение входит проба реальным движком по НОВОЙ маске.
+    """
+    out = {
+        'адрес': '%s%d' % (col_letter(col_idx or 0), (row_idx or 0) + 1),
+        'строка': (row_idx or 0) + 1,
+        'предложения': [],
+    }
+    other_sheet = sheet and sheet != mask_cfg.get('лист')
+
+    def _with_sheet(patch, desc):
+        """Если клик на другом листе — патч включает и смену листа."""
+        if other_sheet:
+            patch = dict(patch)
+            patch['лист'] = sheet
+            desc = '%s (лист «%s»)' % (desc, sheet)
+        return patch, desc
+
+    if other_sheet:
+        prop, _err = propose_sheet(mask_cfg, sheet)
+        out['предложения'].append(_with_trial(mask_cfg, prop, path, sheet,
+                                              field_name, kind='лист'))
+    # строка данных
+    prop, err = propose_row(mask_cfg, path, sheet, row_idx or 0)
+    if prop:
+        prop['patch'], prop['desc'] = _with_sheet(prop['patch'],
+                                                  prop['desc'])
+        out['предложения'].append(_with_trial(mask_cfg, prop, path, sheet,
+                                              field_name, kind='строка'))
+    elif err and mask_cfg.get('строка'):
+        out['примечание'] = err
+    # колонка значения
+    if field_name and field_name in mask_cfg.get('колонки', {}):
+        prop, _err = propose_column(mask_cfg, field_name, col_idx or 0)
+        prop['patch'], prop['desc'] = _with_sheet(prop['patch'],
+                                                  prop['desc'])
+        out['предложения'].append(_with_trial(mask_cfg, prop, path, sheet,
+                                              field_name, kind='колонка'))
+    # название в список
+    if mask_cfg.get('режим') == 'строки_по_списку':
+        prop, _err = propose_names(mask_cfg, row_idx or 0, path, sheet)
+        if prop:
+            prop['patch'], prop['desc'] = _with_sheet(prop['patch'],
+                                                      prop['desc'])
+            out['предложения'].append(_with_trial(mask_cfg, prop, path,
+                                                 sheet, field_name,
+                                                 kind='названия'))
+    return out
+
+
+def _with_trial(mask_cfg, prop, path, sheet, field_name, kind):
+    """Проба реальным движком по маске с применённым патчем."""
+    import copy as _copy
+    from core.profile import deep_merge as _dm
+    trial = None
+    try:
+        mask_new = _dm(_copy.deepcopy(mask_cfg), prop['patch'])
+        if kind == 'колонка' and field_name:
+            trial = trial_read(mask_new, path, sheet, field_name)
+        elif kind == 'строка':
+            sf = SourceFile(path)
+            ri = sf.find_row(sheet, mask_new.get('строка'))
+            trial = ({'найдена_строка': ri + 1} if ri is not None
+                     else {'error': 'по этим ключам строка НЕ найдётся '
+                                    '— будет 0'})
+        elif kind == 'лист':
+            trial = {'лист': sheet}
+    except Exception as e:
+        trial = {'error': str(e)}
+    prop = dict(prop)
+    prop['kind'] = kind
+    prop['trial'] = trial
+    return prop
 
 
 def propose_names(mask_cfg, row_idx, path, sheet):
@@ -126,7 +205,7 @@ def propose_names(mask_cfg, row_idx, path, sheet):
         df = sf.sheet(sheet)
         name_col = mask_cfg.get('названия_в_колонке', 0)
         v = df.iat[row_idx, name_col] if name_col < df.shape[1] else None
-        name = _cell_str(v)
+        name = _disp(v)
     except Exception as e:
         return None, 'лист не читается: %s' % e
     if not name:

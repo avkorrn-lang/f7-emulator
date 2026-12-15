@@ -39,6 +39,7 @@ button.primary:hover { background: #0a4fd0; }
 button.ghost { background: #1b3a5c; color: #dce6f1; }
 button.ghost:hover { background: #24486e; }
 button.mini { padding: 4px 8px; background: #1b3a5c; color: #fff; }
+button.mini.light { background: #eef2f7; color: #1c2733; border: 1px solid var(--line); }
 button.danger { background: var(--err); color: #fff; }
 button:disabled { opacity: .45; cursor: default; }
 
@@ -53,14 +54,18 @@ button:disabled { opacity: .45; cursor: default; }
   background: var(--panel); border-left: 1px solid var(--line);
   display: flex; flex-direction: column; overflow: hidden;
 }
-.panel-title { font-weight: 700; padding: 10px 14px 6px; border-bottom: 1px solid var(--line); }
+.panel-title { font-weight: 700; padding: 10px 14px 6px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+.panel-title .mini { margin-left: auto; }
 #cellHead { padding: 8px 14px; font-size: 13px; color: var(--muted); border-bottom: 1px dashed var(--line); }
 #cellHead b { color: var(--text); font-size: 14px; }
-#graphWrap { flex: 1; overflow: auto; background: #fbfcfe; }
+#cellHead .chips { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+#cellHead .chips button { font-size: 12px; padding: 5px 10px; }
+#graphWrap { flex: 1; overflow: auto; background: #fbfcfe; text-align: center; }
+#graphWrap svg { display: inline-block; max-width: 100%; }
 #legend { padding: 6px 14px; display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line); }
 #legend .k { display: inline-flex; align-items: center; gap: 4px; }
 #legend .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
-#nodeDetails { max-height: 34%; overflow: auto; padding: 8px 14px; border-top: 1px solid var(--line); background: #f8fafc; }
+#nodeDetails { max-height: 30%; overflow: auto; padding: 8px 14px; border-top: 1px solid var(--line); background: #f8fafc; }
 #nodeDetails table { border-collapse: collapse; width: 100%; font-size: 12px; }
 #nodeDetails td { border-bottom: 1px dotted var(--line); padding: 3px 6px 3px 0; vertical-align: top; }
 #nodeDetails td.k { color: var(--muted); white-space: nowrap; width: 40%; }
@@ -74,11 +79,12 @@ button:disabled { opacity: .45; cursor: default; }
 #tabs .tab.active { background: #fff; border-bottom-color: #fff; font-weight: 600; }
 #tabs .tab.err::after { content: " !"; color: var(--err); font-weight: 700; }
 
+#reportWrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 #reportTitle { font-size: 14px; font-weight: 700; margin: 2px 0 8px; }
 #reportHint { color: var(--muted); padding: 6px 0; }
 #reportMeta { color: var(--muted); font-size: 12px; margin-top: 8px; }
 
-.report-table { overflow: auto; }
+.report-table { flex: 1; overflow: auto; }
 .report-table table { border-collapse: collapse; background: #fff; }
 .report-table th, .report-table td {
   border: 1px solid var(--line); padding: 4px 8px; font-size: 12.5px;
@@ -98,13 +104,11 @@ button:disabled { opacity: .45; cursor: default; }
 .report-table tr.grouphdr td { background: #eef2f7; font-weight: 700; text-align: right; }
 .report-table .subhdr { font-size: 10.5px; color: var(--muted); font-weight: 400; }
 .report-table td.plan { background: #fff7d6; }
-.report-table td.fact { }
 .report-table td.iv { background: #e3f2fd; }
 
 /* граф */
-#graph { display: block; }
+#graph { display: inline-block; }
 #graph text { font-size: 11px; }
-#graph .node rect { rx: 6; }
 #graph .node text.lbl { font-weight: 600; fill: #102a43; }
 #graph .node text.val { fill: #0b6e4f; font-weight: 700; }
 #graph .node.selected rect { stroke: var(--accent); stroke-width: 2.4px; }
@@ -114,23 +118,45 @@ button:disabled { opacity: .45; cursor: default; }
 /* модальные окна */
 .modal-back { position: fixed; inset: 0; background: rgba(16,34,56,.45); display: flex; align-items: center; justify-content: center; z-index: 50; }
 .modal-back.hidden, .hidden { display: none !important; }
-.modal { background: #fff; border-radius: 8px; max-width: 92vw; width: 900px; max-height: 90vh; display: flex; flex-direction: column; box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+.modal { background: #fff; border-radius: 8px; max-width: 94vw; width: 960px; max-height: 92vh; display: flex; flex-direction: column; box-shadow: 0 12px 40px rgba(0,0,0,.25); }
 .modal-title { font-weight: 700; font-size: 15px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
 #modalBody { padding: 12px 16px; overflow: auto; }
 .modal-actions { padding: 10px 16px; border-top: 1px solid var(--line); display: flex; gap: 10px; justify-content: flex-end; }
 
-/* сетка исходника в редакторе привязок */
-.srcgrid table { border-collapse: collapse; }
-.srcgrid th, .srcgrid td { border: 1px solid var(--line); padding: 2px 7px; font-size: 12px; white-space: nowrap; }
-.srcgrid th { background: #e9eef5; position: sticky; top: 0; z-index: 2; }
-.srcgrid th.rownum, .srcgrid td.rownum { background: #eef1f5; color: var(--muted); text-align: right; width: 40px; cursor: pointer; }
-.srcgrid th.rownum:hover, .srcgrid td.rownum:hover { background: #d7e2f0; }
-.srcgrid td.cellv { cursor: pointer; }
+/* редактор привязок */
+.bind-now { padding: 8px 10px; background: #f8fafc; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 10px; font-size: 12.5px; }
+.bind-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.bind-controls select { border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; font-size: 12.5px; max-width: 340px; background: #fff; }
+
+/* сетка исходника «как в Excel» */
+.srcgrid table.excel { border-collapse: collapse; }
+.srcgrid table.excel th, .srcgrid table.excel td {
+  border: 1px solid #cbd5e1; padding: 2px 7px; font-size: 12px;
+  white-space: nowrap; min-width: 34px; max-width: 220px; overflow: hidden;
+  text-overflow: ellipsis; background: #fff;
+}
+.srcgrid table.excel th { background: #e9eef5; position: sticky; top: 0; z-index: 3; text-align: center; font-weight: 600; min-width: 34px; }
+.srcgrid table.excel th.corner { background: #eef1f5; z-index: 4; left: 0; }
+.srcgrid table.excel td.rownum, .srcgrid table.excel th.rownum {
+  background: #eef1f5; color: var(--muted); text-align: right; min-width: 38px;
+  position: sticky; left: 0; z-index: 2; cursor: default;
+}
+.srcgrid td.cellv { cursor: pointer; text-align: left; }
+.srcgrid td.cellv.num { text-align: right; }
 .srcgrid td.cellv:hover { background: var(--accent-soft); }
-.srcgrid td.hl { background: #fde68a !important; outline: 1.5px solid #b45309; }
-.srcgrid td.key { background: #fef3c7; }
-.srcgrid td.valcol { background: #dcfce7; }
-.srcgrid .scroll { max-height: 340px; overflow: auto; }
+.srcgrid td.cellv.hl { background: #fde68a !important; outline: 2px solid #b45309; z-index: 1; }
+.srcgrid td.cellv.key { background: #fef3c7; }
+.srcgrid td.cellv.key.hl { background: #fde68a !important; }
+.srcgrid td.cellv.valcol { background: #dcfce7; }
+.srcgrid td.cellv.valcol.hl { background: #fde68a !important; }
+.srcgrid .scroll { max-height: 380px; overflow: auto; }
+
+/* предложения правки */
+.prop-head { margin: 8px 0 4px; font-size: 13px; }
+.prop-card { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; background: #fbfcfe; }
+.prop-title { font-weight: 700; font-size: 13px; }
+.prop-desc { color: var(--text); font-size: 12.5px; margin: 3px 0; }
+.prop-card button.primary { margin-top: 4px; }
 
 .pill { display: inline-block; background: #eef2f7; border: 1px solid var(--line); border-radius: 10px; padding: 1px 8px; font-size: 11.5px; margin: 0 4px 4px 0; }
 .pill b { font-size: 11.5px; }
@@ -145,10 +171,6 @@ button:disabled { opacity: .45; cursor: default; }
 .fm { display: flex; flex-direction: column; gap: 8px; }
 .fm label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .fm input, .fm select, .fm textarea { border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; font-size: 13px; }
-.fm .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.steps { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 8px; }
-.step { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; flex: 1; min-width: 240px; }
-.step h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); }
 .browse-list { max-height: 340px; overflow: auto; }
 .browse-list div { padding: 4px 8px; cursor: pointer; border-radius: 4px; }
 .browse-list div:hover { background: var(--accent-soft); }

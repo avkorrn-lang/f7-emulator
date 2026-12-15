@@ -1,4 +1,5 @@
-/* Граф происхождения ячейки: дерево -> SVG (без внешних библиотек). */
+/* Граф происхождения ячейки: дерево -> SVG (без внешних библиотек).
+   Режимы: «вписать» (весь граф виден) и «1:1» (реальный размер + прокрутка). */
 'use strict';
 
 const KINDS = {
@@ -27,11 +28,13 @@ const KINDS = {
 };
 
 const NW = 178, NH = 46, GX = 34, GY = 10, PAD = 12;
+let G_MODE = 'fit';      // 'fit' | '1:1'
+let G_SIZE = { W: 0, H: 0 };
 
 function renderGraph(svg, tree, onNode) {
   if (!tree) { svg.innerHTML = ''; return; }
 
-  // назначить id и посчитать размеры поддеревьев
+  // размеры поддеревьев
   let idSeq = 0;
   (function walk(n) {
     n._id = 'n' + (idSeq++);
@@ -61,8 +64,8 @@ function renderGraph(svg, tree, onNode) {
 
   const W = PAD * 2 + (maxDepth + 1) * NW + maxDepth * GX;
   const H = tree._h + PAD * 2;
-  svg.setAttribute('width', W);
-  svg.setAttribute('height', H);
+  G_SIZE = { W, H };
+
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.innerHTML = '';
 
@@ -85,10 +88,10 @@ function renderGraph(svg, tree, onNode) {
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('class', 'node');
     g.setAttribute('transform', `translate(${n._x}, ${n._y})`);
-    g.dataset.id = n._id;
     const k = KINDS[n.kind] || { c: '#eef2f7', b: '#64748b' };
     const rect = document.createElementNS(NS, 'rect');
     rect.setAttribute('width', NW); rect.setAttribute('height', NH);
+    rect.setAttribute('rx', 6);
     rect.setAttribute('fill', n.status === 'err' ? '#fee2e2' : k.c);
     rect.setAttribute('stroke', n.status === 'err' ? '#dc2626' : k.b);
     rect.setAttribute('stroke-width', n.status === 'warn' ? '2.2' : '1.2');
@@ -119,7 +122,36 @@ function renderGraph(svg, tree, onNode) {
     nodes.appendChild(g);
   }
   draw(tree);
+  applyGraphMode();
 }
+
+function applyGraphMode() {
+  const svg = $('graph');
+  if (!svg || !G_SIZE.W) return;
+  if (G_MODE === 'fit') {
+    const w = ($('graphWrap').clientWidth || 500) - 4;
+    const scale = Math.min(1, w / G_SIZE.W);
+    svg.setAttribute('width', Math.round(G_SIZE.W * scale));
+    svg.setAttribute('height', Math.round(G_SIZE.H * scale));
+  } else {
+    svg.setAttribute('width', G_SIZE.W);
+    svg.setAttribute('height', G_SIZE.H);
+  }
+}
+
+function toggleGraphMode() {
+  G_MODE = G_MODE === 'fit' ? '1:1' : 'fit';
+  const b = $('btnGraphZoom');
+  b.textContent = G_MODE === 'fit' ? '1:1' : 'Вписать';
+  b.title = G_MODE === 'fit'
+    ? 'Показать граф в реальном размере (прокрутка)'
+    : 'Вписать весь граф в окно';
+  applyGraphMode();
+}
+
+window.addEventListener('resize', () => {
+  if (G_MODE === 'fit') applyGraphMode();
+});
 
 function renderLegend(el) {
   el.innerHTML = '';
@@ -128,8 +160,8 @@ function renderLegend(el) {
     if (n && n.kind) used.add(n.kind);
     (n && n.children || []).forEach(walk);
   })(window._lastTree);
-  // показать основные виды
-  for (const k of Object.keys(KINDS)) {
+  const items = Object.keys(KINDS).filter(k => used.has(k));
+  for (const k of items) {
     const v = KINDS[k];
     const s = document.createElement('span');
     s.className = 'k';

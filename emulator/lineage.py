@@ -95,8 +95,12 @@ def _mask_node(profile, mask_name):
             how = str(loc.get('тип'))
     else:
         how = 'режим %s' % mask.get('режим', '?')
+    edit = {'source': mask_name}
+    cols = mask.get('колонки') or {}
+    if len(cols) == 1:
+        edit['field'] = next(iter(cols))
     return _node('источник', mask_name, details={'чтение': how},
-                 edit={'source': mask_name})
+                 edit=edit)
 
 
 def _sheet_node(sheet):
@@ -146,7 +150,7 @@ def _mask_col_branch(e, mask, col_name, col_idx, mask_name):
     sheet = mask.get('лист')
     m_node = _node('источник', mask_name,
                   details={'чтение': _mask_how(mask)},
-                  edit={'source': mask_name})
+                  edit={'source': mask_name, 'field': col_name})
     s_node = _sheet_node(sheet)
     loc = mask.get('строка')
     if loc and loc.get('тип') == 'по_полям':

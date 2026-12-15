@@ -87,7 +87,7 @@ def main():
         check('«Злокачественные»' in s or 'Злокачественные' in s,
               'в дереве ключи строки')
 
-        print('C. Предложения правок привязок')
+        print('C. Предложения правок по клику на ячейку (как в Excel)')
         f = os.path.join(src, 'Башмаковский.xlsx')
         mask = profile['исходники']['зно_2000_м']
         prop, err = bindings.propose_row(mask, f, '2000', 0)
@@ -103,13 +103,22 @@ def main():
             f, '2000', 'всего')
         check(trial.get('value') == 0.0,
               'проба реальным движком: колонка 6 → значение 0')
-        bad = bindings.propose_row(mask, f, '2000', 9)
-        if bad[0] is None:
-            trial2 = bindings.trial_read(
-                {**mask, 'строка': bad if False else mask['строка']},
-                f, '2000', 'всего')
-        # ключи пустой строки не находятся — движок скажет «строка не найдена»
+        # единое предложение: клик по ячейке E1 (значение 52)
+        cell = bindings.propose_cell(mask, f, '2000', 0, 4, 'всего')
+        kinds = [p['kind'] for p in cell['предложения']]
+        check(cell['адрес'] == 'E1', 'propose_cell: адрес ячейки E1')
+        check('строка' in kinds and 'колонка' in kinds,
+              'propose_cell: есть предложения и строки, и колонки')
+        col_prop = next(p for p in cell['предложения']
+                        if p['kind'] == 'колонка')
+        check(col_prop['trial'].get('value') == 52,
+              'propose_cell: проба колонки — 52')
+        check('лист' not in kinds, 'propose_cell: лист не предлагается '
+                                   'на том же листе')
+        # сетка «как в Excel»: полная, без .0 у чисел
         sf = bindings.read_sheet_grid(f, '2000')
+        check(sf['rows'][0][4] == '52', 'сетка Excel: 52 без .0')
+        check(sf['rows'][1][4] == '54', 'сетка Excel: 54 без .0')
         check(len(sf['rows']) == 2, 'сетка листа: 2 строки')
     finally:
         conv.cleanup()
@@ -166,6 +175,7 @@ def main():
     th = threading.Thread(target=httpd.serve_forever, daemon=True)
     th.start()
     base = 'http://127.0.0.1:%d' % port
+    saved_settings = state.load_settings()          # вернуть после теста
     try:
         def call(p, body=None):
             if body is None:
@@ -189,11 +199,23 @@ def main():
               'GET /api/lineage: дерево происхождения')
         mc = call('/api/mask?name=' + urllib.parse.quote('зно_2000_м'))
         check(mc['mask']['лист'] == '2000', 'GET /api/mask: контекст маски')
+        # предложение по клику на ячейку через HTTP
+        pr = call('/api/bind/propose', {
+            'mask': 'зно_2000_м', 'file': 'Башмаковский.xlsx',
+            'sheet': '2000', 'row': 0, 'col': 4, 'field': 'всего'})
+        kinds = [p['kind'] for p in pr['предложения']]
+        check('строка' in kinds and 'колонка' in kinds,
+              'POST /api/bind/propose: предложения по клику')
+        colp = next(p for p in pr['предложения'] if p['kind'] == 'колонка')
+        check(colp['patch_full']['исходники']['зно_2000_м']['колонки']
+              ['всего']['колонка'] == 4, 'HTTP: патч колонки полный')
         b = srv.EMU
     finally:
         httpd.shutdown()
         if srv.EMU.conv is not None:
             srv.EMU.conv.cleanup()
+        if saved_settings:
+            state.save_settings(saved_settings)     # не портим файл юзера
 
     print()
     if FAILS:

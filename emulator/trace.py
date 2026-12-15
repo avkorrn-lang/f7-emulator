@@ -28,11 +28,16 @@ class TraceLog:
         self.canonical_to_raw[canonical] = raw
 
     def original_name(self, canonical_or_path):
-        """Сырое имя файла по каноническому (для показа юзеру)."""
+        """Сырое имя файла по каноническому (для показа юзеру).
+
+        Ищет по полному имени, стему и стему+'.xlsx': в карте ключи
+        канонических имён бывают как со расширением, так и без.
+        """
         base = str(canonical_or_path).replace('\\', '/').split('/')[-1]
         stem = base[:-5] if base.lower().endswith('.xlsx') else base
-        if stem in self.canonical_to_raw:
-            return self.canonical_to_raw[stem]
+        for key in (base, stem, stem + '.xlsx'):
+            if key in self.canonical_to_raw:
+                return self.canonical_to_raw[key]
         return base
 
 

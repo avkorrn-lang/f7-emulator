@@ -40,13 +40,15 @@
     <nav id="tabs"></nav>
     <div id="reportWrap">
       <div id="reportTitle"></div>
-      <div id="reportHint">Выберите папку исходников и нажмите «Пересчитать». Кликните по любой ячейке отчёта — увидите, откуда она взялась.</div>
+      <div id="reportHint">Выберите папку исходников и нажмите «Пересчитать». Кликните по любой ячейке отчёта — увидите, откуда она взялась, и сможете поправить.</div>
       <div id="report" class="report-table"></div>
       <div id="reportMeta"></div>
     </div>
   </section>
   <aside id="right">
-    <div class="panel-title">Происхождение ячейки</div>
+    <div class="panel-title">Происхождение ячейки
+      <button id="btnGraphZoom" class="mini light" title="Показать граф в реальном размере">1:1</button>
+    </div>
     <div id="cellHead"></div>
     <div id="graphWrap">
       <svg id="graph"></svg>
