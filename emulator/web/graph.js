@@ -1,5 +1,7 @@
 /* Граф происхождения ячейки: дерево -> SVG (без внешних библиотек).
-   Режимы: «вписать» (весь граф виден) и «1:1» (реальный размер + прокрутка). */
+   Раскладка — сверху вниз (глубина вниз, ветви по горизонтали): так
+   глубокие цепочки читаются в узкой высокой панели.
+   Режимы: «вписать» (весь граф виден, но не мельче 0.72) и «1:1». */
 'use strict';
 
 const KINDS = {
@@ -27,43 +29,31 @@ const KINDS = {
   'профиль':     { c: '#f1f5f9', b: '#64748b', n: 'профиль' },
 };
 
-const NW = 178, NH = 46, GX = 34, GY = 10, PAD = 12;
+const NW = 250, NH = 58, GX = 26, GY = 16, PAD = 14;
 let G_MODE = 'fit';      // 'fit' | '1:1'
 let G_SIZE = { W: 0, H: 0 };
+const G_MIN_SCALE = 0.72;  // мельче этого — лучше прокрутка, чем нечитаемо
 
 function renderGraph(svg, tree, onNode) {
   if (!tree) { svg.innerHTML = ''; return; }
 
-  // размеры поддеревьев
+  // размеры поддеревьев: ширина и максимальная глубина
   let idSeq = 0;
-  (function walk(n) {
-    n._id = 'n' + (idSeq++);
-    n._h = Math.max(NH, (n.children || []).reduce(
-      (s, c) => s + walk(c), 0) + GY * Math.max(0, (n.children || []).length - 1));
-    return n._h;
-  })(tree);
-
-  const positions = [];
   let maxDepth = 0;
-
-  function layout(n, depth, top) {
+  (function walk(n, d) {
+    n._id = 'n' + (idSeq++);
+    n._d = d;
+    if (d > maxDepth) maxDepth = d;
     const kids = n.children || [];
-    const kidsH = kids.reduce((s, c) => s + c._h, 0) + GY * (kids.length - 1);
-    let y = top + (n._h - Math.max(NH, kidsH)) / 2;
-    const x = PAD + depth * (NW + GX);
-    n._x = x; n._y = y;
-    maxDepth = Math.max(maxDepth, depth);
-    positions.push(n);
-    let cy = top;
-    for (const c of kids) {
-      layout(c, depth + 1, cy);
-      cy += c._h + GY;
-    }
-  }
-  layout(tree, 0, 0);
+    if (!kids.length) { n._w = NW; return NW; }
+    let w = 0;
+    for (const c of kids) w += walk(c, d + 1);
+    n._w = Math.max(NW, w + GX * (kids.length - 1));
+    return n._w;
+  })(tree, 0);
 
-  const W = PAD * 2 + (maxDepth + 1) * NW + maxDepth * GX;
-  const H = tree._h + PAD * 2;
+  const W = tree._w + PAD * 2;
+  const H = (maxDepth + 1) * (NH + GY) - GY + PAD * 2;
   G_SIZE = { W, H };
 
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
@@ -74,13 +64,33 @@ function renderGraph(svg, tree, onNode) {
   const nodes = document.createElementNS(NS, 'g');
   svg.appendChild(edges); svg.appendChild(nodes);
 
+  // раскладка сверху вниз: родитель над детьми, по центру их
+  function place(n, xLeft, depth) {
+    const kids = n.children || [];
+    let cx = xLeft;
+    const centers = [];
+    for (const c of kids) {
+      const cc = place(c, cx, depth + 1);
+      centers.push(cc);
+      cx += c._w + GX;
+    }
+    n._cx = kids.length
+      ? (centers[0] + centers[centers.length - 1]) / 2
+      : xLeft + NW / 2;
+    n._x = n._cx - NW / 2;
+    n._y = PAD + depth * (NH + GY);
+    return n._cx;
+  }
+  place(tree, PAD, 0);
+
   function draw(n) {
     for (const c of (n.children || [])) {
       const p = document.createElementNS(NS, 'path');
-      const x1 = n._x + NW, y1 = n._y + NH / 2;
-      const x2 = c._x, y2 = c._y + NH / 2;
-      const mx = (x1 + x2) / 2;
-      p.setAttribute('d', `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`);
+      const x1 = n._cx, y1 = n._y + NH;
+      const x2 = c._cx, y2 = c._y;
+      const my = (y1 + y2) / 2;
+      p.setAttribute('d',
+        `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`);
       p.setAttribute('class', 'edge');
       edges.appendChild(p);
       draw(c);
@@ -91,7 +101,7 @@ function renderGraph(svg, tree, onNode) {
     const k = KINDS[n.kind] || { c: '#eef2f7', b: '#64748b' };
     const rect = document.createElementNS(NS, 'rect');
     rect.setAttribute('width', NW); rect.setAttribute('height', NH);
-    rect.setAttribute('rx', 6);
+    rect.setAttribute('rx', 7);
     rect.setAttribute('fill', n.status === 'err' ? '#fee2e2' : k.c);
     rect.setAttribute('stroke', n.status === 'err' ? '#dc2626' : k.b);
     rect.setAttribute('stroke-width', n.status === 'warn' ? '2.2' : '1.2');
@@ -100,15 +110,18 @@ function renderGraph(svg, tree, onNode) {
 
     const t1 = document.createElementNS(NS, 'text');
     t1.setAttribute('class', 'lbl');
-    t1.setAttribute('x', 8); t1.setAttribute('y', 18);
+    t1.setAttribute('x', 10); t1.setAttribute('y', 22);
     let lbl = n.label || '';
-    if (lbl.length > 26) lbl = lbl.slice(0, 25) + '…';
+    const t1_title = document.createElementNS(NS, 'title');
+    t1_title.textContent = lbl;
+    if (lbl.length > 30) lbl = lbl.slice(0, 29) + '…';
     t1.textContent = lbl;
+    t1.appendChild(t1_title);
     g.appendChild(t1);
 
     const t2 = document.createElementNS(NS, 'text');
     t2.setAttribute('class', 'val');
-    t2.setAttribute('x', 8); t2.setAttribute('y', 38);
+    t2.setAttribute('x', 10); t2.setAttribute('y', 45);
     t2.textContent = n.value !== null && n.value !== undefined && n.value !== ''
       ? '= ' + n.value : '';
     g.appendChild(t2);
@@ -130,7 +143,7 @@ function applyGraphMode() {
   if (!svg || !G_SIZE.W) return;
   if (G_MODE === 'fit') {
     const w = ($('graphWrap').clientWidth || 500) - 4;
-    const scale = Math.min(1, w / G_SIZE.W);
+    const scale = Math.max(G_MIN_SCALE, Math.min(1, w / G_SIZE.W));
     svg.setAttribute('width', Math.round(G_SIZE.W * scale));
     svg.setAttribute('height', Math.round(G_SIZE.H * scale));
   } else {

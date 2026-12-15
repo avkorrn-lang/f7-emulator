@@ -131,9 +131,10 @@ def _field_tree(profile, rep, run, field, district):
     tl = run['trace']
     children = []
     for e in entries:
+        raw = tl.original_name(os.path.basename(e['file']))
         f = _file_node(e, rep, tl)
         f['children'] = [_mask_col_branch(e, mask, col_name, col_idx,
-                                          src_name)]
+                                          src_name, raw_name=raw)]
         children.append(f)
     if not entries:
         # файла нет / строка не найдена с политикой «ноль»
@@ -145,12 +146,17 @@ def _field_tree(profile, rep, run, field, district):
     return _node('поле', field, value=entries[0]['value'], children=children)
 
 
-def _mask_col_branch(e, mask, col_name, col_idx, mask_name):
-    """Ветка: маска -> лист -> строка -> колонка -> значение."""
+def _mask_col_branch(e, mask, col_name, col_idx, mask_name, raw_name=None):
+    """Ветка: маска -> лист -> строка -> колонка -> значение.
+
+    edit.cell — машиночитаемое место, откуда сейчас берутся данные
+    (файл/лист/строка/колонка): фронт открывает исходник и подсвечивает его.
+    """
     sheet = mask.get('лист')
     m_node = _node('источник', mask_name,
                   details={'чтение': _mask_how(mask)},
-                  edit={'source': mask_name, 'field': col_name})
+                  edit=_edit_info(mask_name, col_name, sheet,
+                                  e.get('row_idx'), col_idx, raw_name))
     s_node = _sheet_node(sheet)
     loc = mask.get('строка')
     if loc and loc.get('тип') == 'по_полям':
@@ -194,6 +200,29 @@ def _mask_col_branch(e, mask, col_name, col_idx, mask_name):
     return m_node
 
 
+def _edit_info(mask_name, col_name, sheet, row_idx, col_idx, raw_name=None,
+                cells=None):
+    """edit-информация узла: источник + точное место в исходнике.
+
+    cell — контекст (лист/файл; для одиночной ячейки ещё row/col);
+    cells — список таких ячеек (для сумм по кодам);
+    file — сырое имя файла (как видит пользователь в папке МО).
+    """
+    e = {'source': mask_name}
+    if col_name:
+        e['field'] = col_name
+    cell = {'sheet': sheet}
+    if raw_name:
+        cell['file'] = raw_name
+    if row_idx is not None and col_idx is not None:
+        cell['row'] = row_idx
+        cell['col'] = col_idx
+    e['cell'] = cell
+    if cells:
+        e['cells'] = cells
+    return e
+
+
 def _mask_how(mask):
     loc = mask.get('строка')
     if loc:
@@ -209,10 +238,10 @@ def _mask_how(mask):
     return '?'
 
 
-def _mask_node_simple(mask_name, extra=None):
+def _mask_node_simple(mask_name, extra=None, edit=None):
     n = _node('источник', mask_name,
               details={'чтение': _mask_how(_cur_profile_mask(mask_name))},
-              edit={'source': mask_name})
+              edit=edit or {'source': mask_name})
     return n
 
 
@@ -360,12 +389,14 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
         col_cfg = mask['колонки'][col_name]
         entries = _indicator_traces(run, rep, district,
                                     field_hint=col_name)
+        tl = run['trace']
         children = []
         for e in entries:
-            f = _file_node(e, rep, run['trace'])
+            raw = tl.original_name(os.path.basename(e['file']))
+            f = _file_node(e, rep, tl)
             f['children'] = [_mask_col_branch(e, mask, col_name,
                                               col_cfg.get('колонка'),
-                                              mask_name)]
+                                              mask_name, raw_name=raw)]
             children.append(f)
         cell_node['children'] = [_node(
             'спец', 'итоговая строка «%s»' % спец['имя'],
@@ -388,23 +419,25 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
     files = []
     total = 0.0
     used_codes = sorted({c for c in mkb if mkb[c] == loc})
+    tl = run['trace']
     for e in entries:
-        # фильтрация как в collect_pivot (для показа)
-        rows = list(e['rows'])
+        # фильтрация как в collect_pivot (для показа); пары строка+№ в листе
+        pairs = list(zip(e['rows'], e.get('row_idxs') or []))
         if dedup:
             seen1, flt = set(), []
-            for r in rows:
+            for r, ri in pairs:
                 if r['код'] in dedup:
                     if r['код'] in seen1:
                         continue
                     seen1.add(r['код'])
-                flt.append(r)
-            rows = flt
+                flt.append((r, ri))
+            pairs = flt
         if ex_num:
-            rows = [r for r in rows if r.get('номер') != ex_num]
+            pairs = [p for p in pairs if p[0].get('номер') != ex_num]
         contrib = []
+        cells = []
         s = 0.0
-        for r in rows:
+        for r, ri in pairs:
             if mkb.get(r['код']) != loc:
                 continue
             v = r.get(col_name, 0.0)
@@ -412,12 +445,17 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
             contrib.append(_node('код', '%s (стр. %s)' % (r['код'],
                                                          r.get('номер')),
                                  value=v))
+            if ri is not None:
+                cells.append({'row': ri, 'col': col_idx})
         total += s
         if contrib:
-            fnode = _file_node(e, rep, run['trace'])
+            raw = tl.original_name(os.path.basename(e['file']))
+            fnode = _file_node(e, rep, tl)
             sheet = _sheet_node(mask.get('лист'))
             sheet['children'] = contrib
-            m_node = _mask_node_simple(mask_name)
+            m_node = _mask_node_simple(mask_name,
+                edit=_edit_info(mask_name, col_name, mask.get('лист'),
+                                 None, None, raw_name=raw, cells=cells))
             m_node['details'] = {'режим': mask.get('режим'),
                                  'колонка меры': '%s → колонка %d'
                                  % (col_name, col_idx)}
@@ -426,6 +464,16 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
             files.append(fnode)
     mk = _node('справочник', 'СправочникМКБ: коды → «%s»' % loc,
                details={'коды локализации': ', '.join(used_codes)[:300]})
+    if not files:
+        # данных нет (нулевая сумма) — но маска всё равно редактируема
+        m_node = _mask_node_simple(mask_name,
+            edit=_edit_info(mask_name, col_name, mask.get('лист'),
+                             None, None))
+        m_node['details'] = {'режим': mask.get('режим'),
+                             'колонка меры': '%s → колонка %d'
+                             % (col_name, col_idx),
+                             'данные': 'ничего не прочитано — значение 0'}
+        files.append(m_node)
     src = _node('сумма', 'сумма строк кодов', value=total,
                 children=[mk] + files)
     cell_node['children'] = [src]
@@ -547,13 +595,16 @@ def lineage_zab(profile, report_key, run, row_i, loc, sub, month, year):
         my_file_stem = g.get('файл')
         entries = [e for e in entries
                    if _zab_file_of(e['file']) == my_file_stem]
+        tl = run['trace']
         children = []
         for e in entries:
-            f = _file_node(e, rep, run['trace'])
+            raw = tl.original_name(os.path.basename(e['file']))
+            f = _file_node(e, rep, tl)
             f['children'] = [_mask_col_branch(e, mask, col_name,
                                               col_cfg.get('колонка')
                                               if isinstance(col_cfg, dict)
-                                              else col_cfg, mask_name)]
+                                              else col_cfg, mask_name,
+                                              raw_name=raw)]
             children.append(f)
         cell_node['children'] = [_node('итог', 'строка итогов листа',
                                        children=children)]
@@ -568,29 +619,44 @@ def lineage_zab(profile, report_key, run, row_i, loc, sub, month, year):
     codes = rep['локализации'].get(loc, {}).get('коды') or []
     entries = [e for e in _code_traces(run, rep, None)
                if _zab_file_of(e['file']) == g.get('файл')]
+    tl = run['trace']
     children = []
     total = 0.0
     for e in entries:
         contrib = []
+        cells = []
         s = 0.0
-        for r in e['rows']:
+        for r, ri in zip(e['rows'], e.get('row_idxs') or []):
             if r['код'] in codes:
                 v = r.get(col_name, 0.0)
                 s += v
                 contrib.append(_node('код', '%s (стр. %s)'
                                     % (r['код'], r.get('номер')), value=v))
+                if ri is not None:
+                    cells.append({'row': ri, 'col': col_idx})
         total += s
         if contrib:
-            f = _file_node(e, rep, run['trace'])
+            raw = tl.original_name(os.path.basename(e['file']))
+            fnode = _file_node(e, rep, tl)
             sheet = _sheet_node(mask.get('лист'))
             sheet['children'] = contrib
-            m = _mask_node_simple(mask_name)
+            m = _mask_node_simple(mask_name,
+                edit=_edit_info(mask_name, col_name, mask.get('лист'),
+                                 None, None, raw_name=raw, cells=cells))
             m['details'] = {'коды локализации': ', '.join(codes)[:200]}
             m['children'] = [sheet]
-            f['children'] = [m]
-            children.append(f)
+            fnode['children'] = [m]
+            children.append(fnode)
     cell_node['children'] = [_node('сумма', 'сумма строк кодов',
                                    value=total, children=children)]
+    if not children:
+        # данных нет (нуль) — маска всё равно доступна для правки
+        m = _mask_node_simple(mask_name,
+            edit=_edit_info(mask_name, col_name, mask.get('лист'),
+                             None, None))
+        m['details'] = {'коды локализации': ', '.join(codes)[:200],
+                         'данные': 'ничего не прочитано — значение 0'}
+        children.append(m)
     return cell_node
 
 
@@ -601,6 +667,25 @@ def _zab_file_of(path):
 
 
 # ==================== точка входа ====================
+
+def collect_highlights(tree):
+    """Собрать с дерева все edit-записи (привязки к исходникам).
+
+    В записи может быть точное место (cell/cells) — фронт по нему открывает
+    исходник нужного МО и подсвечивает ячейки. Без места — просто открывает
+    лист маски.
+    """
+    out = []
+
+    def walk(n):
+        if n.get('edit') and n['edit'].get('source'):
+            out.append(n['edit'])
+        for c in (n.get('children') or []):
+            walk(c)
+
+    walk(tree)
+    return out
+
 
 def cell_lineage(profile, report_key, run, params, month, year):
     """params: для таблицы {row, col}; для свода {район, локализация, мера};

@@ -9,24 +9,26 @@
 <body>
 
 <header id="topbar">
-  <div class="brand">Эмулятор Ф7</div>
-  <div class="controls">
-    <label>Профиль
-      <select id="selProfile" title="Редакция профиля"></select>
+  <div class="row">
+    <div class="brand">Эмулятор Ф7</div>
+    <label class="grow">Профиль
+      <select id="selProfile" title="Редакция профиля (правки пишутся в профиль-наследник)"></select>
     </label>
-    <button id="btnNewProfile" class="ghost">+ Новый</button>
-    <button id="btnDelta" class="ghost" title="JSON-дельта активного профиля (чем отличается от базы)">Δ</button>
+    <button id="btnNewProfile" class="ghost" title="Создать профиль-наследник">+ Новый</button>
+    <button id="btnDelta" class="ghost" title="JSON-дельта активного профиля (чем отличается от базы)">Δ Дельта</button>
     <button id="btnUndo" class="ghost" title="Откатить последнюю правку">↶ Откат</button>
-    <label>Текущие
+  </div>
+  <div class="row">
+    <label class="path-lab">Текущие
       <input id="inpCurrent" class="path" placeholder="папка с исходниками Ф7" readonly>
       <button id="btnPickCurrent" class="mini" title="Выбрать папку">…</button>
     </label>
-    <label>Годовые
+    <label class="path-lab">Годовые
       <input id="inpYearly" class="path" placeholder="папка годовых (если нужна)" readonly>
       <button id="btnPickYearly" class="mini" title="Выбрать папку">…</button>
     </label>
-    <label>Месяц <input id="inpMonth" type="number" min="1" max="12" value="11" style="width:3.2em"></label>
-    <label>Год <input id="inpYear" type="number" min="2000" max="2100" value="2026" style="width:4.5em"></label>
+    <label>Месяц <input id="inpMonth" type="number" min="1" max="12" value="11"></label>
+    <label>Год <input id="inpYear" type="number" min="2000" max="2100" value="2026"></label>
     <button id="btnRecalc" class="primary">Пересчитать</button>
     <button id="btnFolder" class="ghost" title="Папка с готовыми файлами отчётов">Отчёты</button>
     <button id="btnExit" class="ghost" title="Остановить эмулятор">Выход</button>
@@ -37,14 +39,55 @@
 
 <div id="main">
   <section id="left">
-    <nav id="tabs"></nav>
-    <div id="reportWrap">
-      <div id="reportTitle"></div>
-      <div id="reportHint">Выберите папку исходников и нажмите «Пересчитать». Кликните по любой ячейке отчёта — увидите, откуда она взялась, и сможете поправить.</div>
-      <div id="report" class="report-table"></div>
-      <div id="reportMeta"></div>
+
+    <!-- ======== ВИД 1: ФОРМА ОТЧЁТА ======== -->
+    <div id="viewReport">
+      <nav id="tabs"></nav>
+      <div id="reportWrap">
+        <div id="reportTitle"></div>
+        <div id="reportHint">Выберите папку исходников и нажмите «Пересчитать».
+          Кликните по любой ячейке отчёта — инструмент сразу покажет исходник МО
+          и подсветит место, откуда берутся данные.</div>
+        <div id="report" class="report-table"></div>
+        <div id="reportMeta"></div>
+      </div>
     </div>
+
+    <!-- ======== ВИД 2: ИСХОДНИК МО ======== -->
+    <div id="viewSource" class="hidden">
+      <div id="srcHeader">
+        <button id="btnBack" class="primary big">← К отчёту</button>
+        <div id="srcCellTitle"></div>
+      </div>
+
+      <div class="steps">
+        <span class="step on" id="st1"><b>1</b> Откуда данные сейчас</span>
+        <span class="arr">→</span>
+        <span class="step" id="st2"><b>2</b> Кликните по новой ячейке</span>
+        <span class="arr">→</span>
+        <span class="step" id="st3"><b>3</b> Нажмите «Применить»</span>
+      </div>
+
+      <div id="srcOrigin">
+        <div class="origin-title">Данные для этой ячейки берутся сейчас из:</div>
+        <div id="originBox"></div>
+      </div>
+
+      <div id="srcControls">
+        <label class="mo-lab">МО <select id="selFile" title="Файл МО — только пример, чтобы показать лист"></select></label>
+        <label>Лист <select id="selSheet" title="Лист исходника"></select></label>
+        <div class="mo-note" title="">Правка применяется <b>сразу ко всем МО</b> этого отчёта — файл справа только для примера.</div>
+      </div>
+
+      <div id="srcGridWrap">
+        <div id="srcGrid" class="scroll srcgrid">загрузка…</div>
+      </div>
+
+      <div id="srcProposal"></div>
+    </div>
+
   </section>
+
   <aside id="right">
     <div class="panel-title">Происхождение ячейки
       <button id="btnGraphZoom" class="mini light" title="Показать граф в реальном размере">1:1</button>

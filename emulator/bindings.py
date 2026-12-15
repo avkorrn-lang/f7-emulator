@@ -35,7 +35,8 @@ def read_sheet_grid(path, sheet, max_rows=200, max_cols=40):
     """Сетка листа исходника «как в Excel»: 1:1, с пустыми строками/колонками.
 
     rows[i][j] — значение ячейки (строкой, числа без хвоста .0).
-    Плюс total_rows/total_cols всего листа.
+    Плюс total_rows/total_cols всего листа и col_chars — ширина каждой
+    колонки в символах (для автоширины без обрезки текста/дат).
     """
     import pandas as pd
     try:
@@ -47,8 +48,15 @@ def read_sheet_grid(path, sheet, max_rows=200, max_cols=40):
         row = [_disp(v) for v in df.iloc[i, :max_cols].tolist()]
         row += [''] * (max_cols - len(row))
         rows.append(row)
+    col_chars = []
+    for j in range(len(rows[0]) if rows else 0):
+        w = 3
+        for r in rows:
+            v = r[j] if j < len(r) else ''
+            w = max(w, len(str(v)))
+        col_chars.append(min(w, 60))
     return {'rows': rows, 'total_rows': len(df),
-            'total_cols': df.shape[1]}
+            'total_cols': df.shape[1], 'col_chars': col_chars}
 
 
 def sheets_of(path):

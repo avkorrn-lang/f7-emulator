@@ -296,7 +296,8 @@ class Handler(BaseHTTPRequestHandler):
             if tree is None:
                 self._json({'error': 'нет данных'}, 400)
                 return
-            self._json({'tree': tree})
+            self._json({'tree': tree,
+                        'highlights': lineage.collect_highlights(tree)})
 
     def api_mask(self, q):
         name = q.get('name')

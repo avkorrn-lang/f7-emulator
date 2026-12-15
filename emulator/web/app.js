@@ -1,9 +1,15 @@
 'use strict';
 /* Эмулятор Ф7: логика интерфейса.
 
-Простое правило правки: кликнул по ячейке отчёта — увидел происхождение;
-кнопка «Править привязку» открывает исходник КАК В EXCEL; клик по ячейке
-исходника — инструмент сам предлагает правку; применяется ко всем МО сразу.
+Простой и дружелюбный путь правки:
+  1) кликнул по ячейке отчёта -> СРАЗУ открыт исходник МО,
+     подсвечено место, откуда данные берутся сейчас (зелёным);
+  2) кликнул по другой ячейке исходника -> появились предложения;
+  3) нажал «Применить ко всем МО» -> правка сохранена в профиль-файл JSON,
+     отчёты пересчитаны, возврат к отчёту.
+
+Форма отчёта: шапка + строка МО (просто «МО» — без уточнения, потому что
+любая правка применяется сразу ко всем МО).
 */
 
 const $ = id => document.getElementById(id);
@@ -21,11 +27,14 @@ function colLetter(i) {
   }
   return s;
 }
+const cellAddr = (row, col) => colLetter(col) + (row + 1);
 
 let STATE = null;      // /api/state
 let GRIDS = {};        // key -> {grid, error, ...}
 let CUR_REPORT = null;
-let CUR_CELL = null;   // params текущей выбранной ячейки
+let CUR_CELL = null;   // {key, params, label, value} выбранной ячейки отчёта
+let CUR_HIGHLIGHTS = [];  // места, откуда сейчас берутся данные
+let SRC = null;        // контекст редактирования: {mask, field, files, file, sheet, grid}
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -45,7 +54,7 @@ function toast(msg, err) {
   t.classList.toggle('err', !!err);
   t.classList.remove('hidden');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.add('hidden'), 3800);
+  toast._t = setTimeout(() => t.classList.add('hidden'), 4200);
 }
 function status(msg, err) {
   $('statusline').innerHTML = err ? `<span class="err">${esc(msg)}</span>`
@@ -69,7 +78,9 @@ async function init() {
 function fillHeader() {
   const s = STATE.settings;
   $('inpCurrent').value = s.current_folder || '';
+  $('inpCurrent').title = s.current_folder || '';
   $('inpYearly').value = s.yearly_folder || '';
+  $('inpYearly').title = s.yearly_folder || '';
   $('inpMonth').value = s.month || 11;
   $('inpYear').value = s.year || 2026;
   const sel = $('selProfile');
@@ -125,6 +136,9 @@ function renderTabs() {
 
 function selectReport(key) {
   CUR_REPORT = key;
+  CUR_CELL = null;
+  CUR_HIGHLIGHTS = [];
+  showView('report');
   renderTabs();
   renderReport(key);
   post('/api/settings', { report: key });
@@ -164,22 +178,28 @@ function cellTD(cls) {
 
 function bindCell(td, params) {
   td.classList.add('clickable');
+  td.title = 'Кликните — откроется исходник МО с подсветкой, откуда берутся данные';
+  td._params = { key: CUR_REPORT, ...params };
   td.onclick = () => {
     document.querySelectorAll('#report td.selected').forEach(
       x => x.classList.remove('selected'));
     td.classList.add('selected');
-    showLineage({ key: CUR_REPORT, ...params });
+    selectCell({ key: CUR_REPORT, ...params }, true);
   };
 }
 
 function renderTable(grid, box) {
   const t = document.createElement('table');
   const trh = document.createElement('tr');
-  for (const h of grid.headers) {
+  grid.headers.forEach((h, j) => {
     const th = document.createElement('th');
-    th.textContent = h;
+    if (j === 0) {          // первая колонка — просто «МО», без уточнения:
+      th.textContent = 'МО';// правка применяется ко всем МО сразу
+      th.title = h;
+      th.className = 'mo-h';
+    } else th.textContent = h;
     trh.appendChild(th);
-  }
+  });
   t.appendChild(trh);
   grid.rows.forEach((row, i) => {
     const tr = document.createElement('tr');
@@ -200,7 +220,7 @@ function renderPivot(grid, box) {
   const t = document.createElement('table');
   const trh = document.createElement('tr');
   trh.appendChild(Object.assign(document.createElement('th'),
-    { textContent: 'Район', rowSpan: 2 }));
+    { textContent: 'МО', rowSpan: 2, title: 'правка применяется ко всем МО' }));
   for (const l of grid['локализации']) {
     const th = document.createElement('th');
     th.colSpan = 3;
@@ -244,7 +264,7 @@ function renderZab(grid, box) {
   const t = document.createElement('table');
   const trh = document.createElement('tr');
   trh.appendChild(Object.assign(document.createElement('th'),
-    { textContent: 'МО', rowSpan: 2 }));
+    { textContent: 'МО', rowSpan: 2, title: 'правка применяется ко всем МО' }));
   for (const l of grid['локализации']) {
     const th = document.createElement('th');
     th.colSpan = l['колонок'];
@@ -290,10 +310,9 @@ function renderZab(grid, box) {
   box.appendChild(t);
 }
 
-/* ================= происхождение ячейки ================= */
+/* ================= выбор ячейки: сразу исходник ================= */
 
-async function showLineage(params) {
-  CUR_CELL = params;
+async function selectCell(params, jump) {
   const q = new URLSearchParams();
   q.set('key', params.key);
   for (const k of ['row', 'col', 'район', 'локализация', 'loc', 'sub', 'мера'])
@@ -306,10 +325,34 @@ async function showLineage(params) {
     return;
   }
   const tree = r.tree;
+  CUR_CELL = { ...params, label: tree.label, value: tree.value };
+  CUR_HIGHLIGHTS = r.highlights || [];
+
+  // подсветка ячейки в таблице отчёта
+  document.querySelectorAll('#report td.selected').forEach(
+    x => x.classList.remove('selected'));
+
+  renderLineagePanel(tree);
+  if (jump) {
+    await openSourceView();
+  } else {
+    markSelectedCell(params);
+  }
+}
+
+function markSelectedCell(params) {
+  const tds = document.querySelectorAll('#report td.clickable');
+  for (const td of tds) {
+    const p = td._params;
+    if (!p) continue;
+    const same = Object.keys(p).every(k => String(p[k]) === String(params[k]));
+    if (same) { td.classList.add('selected'); break; }
+  }
+}
+
+function renderLineagePanel(tree) {
   window._lastTree = tree;
   const val = tree.value;
-
-  // маски, участвующие в этой ячейке -> кнопки правки сразу под заголовком
   const edits = {};
   (function walk(n) {
     if (n.edit && n.edit.source)
@@ -323,10 +366,10 @@ async function showLineage(params) {
 
   $('cellHead').innerHTML =
     `<b>${esc(tree.label)}</b>` +
-    (val !== null && val !== undefined ? ` = <b>${esc(val)}</b>` : '') +
+    (val !== null && val !== undefined ? ` = <b>${esc(fmtNum(val))}</b>` : '') +
     (chips ? `<div class="chips">${chips}</div>` : '');
   for (const b of $('cellHead').querySelectorAll('.btn-edit')) {
-    b.onclick = () => openBinding(b.dataset.mask, b.dataset.field);
+    b.onclick = () => openSourceView(b.dataset.mask, b.dataset.field);
   }
 
   renderGraph($('graph'), tree, showNode);
@@ -348,13 +391,29 @@ function showNode(n) {
     html += '</table>';
   }
   if (n.edit && n.edit.source) {
-    html += `<button class="primary btn-edit" onclick="openBinding('${esc(n.edit.source)}','${esc(n.edit.field || '')}')">Править «${esc(n.edit.source)}»</button>`;
+    html += `<button class="primary btn-edit" data-mask="${esc(n.edit.source)}"
+      data-field="${esc(n.edit.field || '')}">Править «${esc(n.edit.source)}»</button>`;
+    const b = html;
+    d.innerHTML = b;
+    const btn = d.querySelector('.btn-edit');
+    if (btn) btn.onclick = () => openSourceView(btn.dataset.mask, btn.dataset.field);
+    return;
   }
   d.innerHTML = html;
 }
-window.openBinding = openBinding;
 
-/* ================= редактор привязок (как в Excel) ================= */
+/* ================= исходник МО ================= */
+
+function showView(which) {
+  $('viewReport').classList.toggle('hidden', which !== 'report');
+  $('viewSource').classList.toggle('hidden', which !== 'source');
+  if (which === 'report' && CUR_CELL) markSelectedCell(CUR_CELL);
+}
+
+function setStep(n) {
+  for (let i = 1; i <= 3; i++)
+    $('st' + i).classList.toggle('on', i <= n);
+}
 
 function describeMask(m) {
   const parts = [];
@@ -371,263 +430,359 @@ function describeMask(m) {
   return parts.join('; ') || '—';
 }
 
-async function openBinding(maskName, fieldName) {
-  if (!maskName || !STATE) return;
+/* Открыть исходник МО: маска + (опц.) поле, или всё для текущей ячейки. */
+async function openSourceView(maskName, fieldName) {
+  if (!STATE) return;
+  let mask = maskName, field = fieldName || null;
+
+  // откуда данные сейчас — по последним highlights выбранной ячейки
+  let hi = [];
+  if (mask) {
+    hi = CUR_HIGHLIGHTS.filter(h => h.source === mask);
+    if (field == null && hi.length) field = hi[0].field || null;
+  } else if (CUR_HIGHLIGHTS.length) {
+    hi = CUR_HIGHLIGHTS;
+    mask = hi[0].source;
+    if (field == null) field = hi[0].field || null;
+  }
+  if (!mask) {
+    toast('Эта ячейка не читается из исходников МО (расчёт или константа)', true);
+    return;
+  }
+
+  const mc = await api('/api/mask?name=' + encodeURIComponent(mask));
+  if (!mc.mask) { toast(mc.error || 'маска не найдена', true); return; }
+  const maskCfg = mc.mask;
+  const fields = Object.keys(maskCfg['колонки'] || {});
+  if (field && !fields.includes(field)) field = null;
+  if (!field && fields.length) field = fields[0];
+
   const files = await api('/api/files');
   if (files.error) { toast(files.error, true); return; }
-  const mc = await api('/api/mask?name=' + encodeURIComponent(maskName));
-  if (!mc.mask) { toast(mc.error || 'маска не найдена', true); return; }
-  let mask = mc.mask;
+  const allFiles = (files.files || []).concat(files.yearly || []);
+  if (!allFiles.length) { toast('В папке исходников нет файлов', true); return; }
 
-  const fields = Object.keys(mask['колонки'] || {});
-  let selField = fieldName && fields.includes(fieldName) ? fieldName
-    : (fields[0] || null);
-
-  $('modalTitle').textContent = `Правка привязки «${maskName}»`;
-  $('modalBody').innerHTML = `
-    <div class="bind-now"><b>Как сейчас:</b> <span id="bindNow"></span></div>
-    <div class="bind-controls">
-      <select id="bindFile" title="файл МО для примера"></select>
-      <select id="bindSheet" title="лист"></select>
-      ${fields.length > 1
-        ? `<select id="bindField" title="поле, чью колонку значений меняем"></select>`
-        : ''}
-    </div>
-    <div class="field-note">Файл берём один для примера — <b>правка применяется
-      ко всем файлам МО сразу</b>. Кликните в таблице по ячейке, откуда надо
-      брать данные — инструмент сам предложит правку.</div>
-    <div class="srcgrid"><div class="scroll" id="srcGrid">загрузка…</div></div>
-    <div id="bindProposal"></div>`;
-  $('modalActions').innerHTML = '<button class="ghost" id="bindClose">Закрыть</button>';
-  $('modal').classList.remove('hidden');
-  $('bindClose').onclick = () => $('modal').classList.add('hidden');
-
-  function renderNow() {
-    $('bindNow').innerHTML = describeMask(mask);
+  // файл МО для примера: из подсветки (файл этого МО), иначе запомненный
+  let file = null;
+  const hiFile = hi.find(h => h.cell && h.cell.file && (
+    allFiles.includes(h.cell.file) ||
+    (files.files || []).includes(h.cell.file)));
+  if (hiFile) file = hiFile.cell.file;
+  else {
+    const remembered = localStorage.getItem('emu.file');
+    if (remembered && allFiles.includes(remembered)) file = remembered;
   }
-  renderNow();
+  if (!file) file = allFiles[0];
 
-  // поле, чью колонку меняем
-  if (fields.length > 1) {
-    const fsel = $('bindField');
-    fsel.innerHTML = '';
-    for (const k of fields) {
-      const o = document.createElement('option');
-      o.value = k; o.textContent = 'поле: ' + k;
-      fsel.appendChild(o);
+  SRC = { mask, field, maskCfg, files: files, file, sheet: null, grid: null };
+
+  // заголовок вида
+  $('srcCellTitle').innerHTML = CUR_CELL
+    ? `ячейка отчёта: <b>${esc(CUR_CELL.label)}</b>` +
+      (CUR_CELL.value != null ? ` = <b>${esc(fmtNum(CUR_CELL.value))}</b>` : '')
+    : `правка привязки «${esc(mask)}»`;
+
+  // «откуда сейчас»: карточки по каждой маске
+  const box = $('originBox');
+  box.innerHTML = '';
+  const perMask = {};
+  for (const h of (mask ? hi : CUR_HIGHLIGHTS)) {
+    (perMask[h.source] = perMask[h.source] || []).push(h);
+  }
+  const sources = Object.keys(perMask).length ? Object.keys(perMask)
+    : (mask ? [mask] : []);
+  for (const srcName of sources) {
+    const hh = perMask[srcName] || [];
+    const mc2 = srcName === mask ? maskCfg
+      : (await api('/api/mask?name=' + encodeURIComponent(srcName))).mask;
+    const card = document.createElement('div');
+    card.className = 'origin-card';
+    let place = '';
+    if (hh.length) {
+      const c0 = hh[0].cell || {};
+      const cells = [];
+      for (const h of hh) {
+        if (h.cell && h.cell.row != null)
+          cells.push(cellAddr(h.cell.row, h.cell.col));
+        for (const c of (h.cells || []))
+          cells.push(cellAddr(c.row, c.col));
+      }
+      const uniq = [...new Set(cells)];
+      place = uniq.length
+        ? ` — сейчас из ${uniq.length === 1 ? 'ячейки' : 'ячеек'} ` +
+          uniq.slice(0, 8).map(a => `<b>${esc(a)}</b>`).join(', ') +
+          (uniq.length > 8 ? ` и ещё ${uniq.length - 8}` : '')
+          + (c0.sheet ? ` листа «${esc(c0.sheet)}»` : '')
+        : '';
     }
-    if (selField) fsel.value = selField;
-    fsel.onchange = () => { selField = fsel.value; paintGrid(); };
+    card.innerHTML =
+      `<div class="m">«${esc(srcName)}»</div>` +
+      `<div class="d">${mc2 ? describeMask(mc2) : ''}${place}</div>`;
+    box.appendChild(card);
   }
+  if (!sources.length)
+    box.innerHTML = '<div class="origin-card"><div class="d">для этой ячейки ' +
+      'нет привязок к исходникам (расчёт/константа)</div></div>';
 
-  const fs = $('bindFile');
+  // поле (если у маски их несколько)
+  renderFieldSelect(fields, field);
+
+  // селекты файла/листа
+  const fs = $('selFile');
   fs.innerHTML = '';
-  for (const f of files.files) {
+  for (const f of files.files || []) {
     const o = document.createElement('option');
     o.value = f; o.textContent = f;
     fs.appendChild(o);
   }
-  const remembered = localStorage.getItem('emu.file');
-  if (remembered && files.files.includes(remembered)) fs.value = remembered;
+  for (const f of files.yearly || []) {
+    const o = document.createElement('option');
+    o.value = f; o.textContent = f + ' (годовая папка)';
+    fs.appendChild(o);
+  }
+  fs.value = file;
+
+  $('srcProposal').innerHTML = '';
+  setStep(1);
+  showView('source');
+
   fs.onchange = async () => {
     localStorage.setItem('emu.file', fs.value);
-    curSheet = null;
+    SRC.file = fs.value;
+    SRC.sheet = null;
     await loadSheet();
   };
-
-  let curSheet = null;
-  let curGrid = null;
-
-  async function loadSheet() {
-    const fname = fs.value;
-    const sh = await api('/api/sheet?file=' + encodeURIComponent(fname)
-      + (curSheet ? '&sheet=' + encodeURIComponent(curSheet) : ''));
-    if (sh.error) { $('srcGrid').innerHTML = esc(sh.error); return; }
-    const ss = $('bindSheet');
-    ss.innerHTML = '';
-    for (const s of sh.sheets) {
-      const o = document.createElement('option');
-      o.value = s; o.textContent = s;
-      ss.appendChild(o);
-    }
-    if (curSheet && sh.sheets.includes(curSheet)) ss.value = curSheet;
-    else if (mask['лист'] && sh.sheets.includes(mask['лист'])) {
-      curSheet = mask['лист']; ss.value = curSheet;
-    }
-    curSheet = sh.sheet;
-    curGrid = sh.grid;
-    paintGrid();
-  }
-
-  $('bindSheet').onchange = async () => {
-    curSheet = $('bindSheet').value;
-    await loadSheet();
-  };
-
-  function paintGrid() {
-    const g = curGrid;
-    const div = $('srcGrid');
-    if (!g || g.error) { div.innerHTML = esc((g && g.error) || 'пусто'); return; }
-    const nCols = Math.max(g.total_cols || 0, 12);
-    const nColsShow = Math.min(nCols, g.rows[0] ? g.rows[0].length : 12);
-    const t = document.createElement('table');
-    t.className = 'excel';
-
-    // шапка: пустой угол + A, B, C…
-    const trh = document.createElement('tr');
-    trh.appendChild(Object.assign(document.createElement('th'),
-      { className: 'corner' }));
-    for (let c = 0; c < nColsShow; c++)
-      trh.appendChild(Object.assign(document.createElement('th'),
-        { textContent: colLetter(c) }));
-    t.appendChild(trh);
-
-    // подсветки текущей привязки
-    const keyCols = (mask['строка'] || {})['колонки'] || [];
-    const valCols = Object.entries(mask['колонки'] || {})
-      .filter(([k]) => !selField || k === selField || Object.keys(mask['колонки']).length === 1)
-      .map(([k, v]) => ({ f: k, c: typeof v === 'object' ? v['колонка'] : v }));
-
-    g.rows.forEach((row, i) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(Object.assign(document.createElement('td'),
-        { className: 'rownum', textContent: i + 1 }));
-      row.forEach((v, c) => {
-        const td = document.createElement('td');
-        td.className = 'cellv';
-        td.textContent = v;
-        if (keyCols.includes(c)) td.classList.add('key');
-        for (const vc of valCols)
-          if (vc.c === c) { td.classList.add('valcol'); td.title = 'поле «' + vc.f + '»'; }
-        td.onclick = () => {
-          t.querySelectorAll('td.hl').forEach(x => x.classList.remove('hl'));
-          td.classList.add('hl');
-          propose(i, c);
-        };
-        tr.appendChild(td);
-      });
-      t.appendChild(tr);
-    });
-    div.innerHTML = '';
-    div.appendChild(t);
-    if (g.total_rows > g.rows.length)
-      div.insertAdjacentHTML('beforeend',
-        `<div class="field-note">показаны первые ${g.rows.length} из ${g.total_rows} строк</div>`);
-  }
-
-  async function propose(rowIdx, colIdx) {
-    const p = $('bindProposal');
-    p.innerHTML = '<div class="field-note">думаю…</div>';
-    const r = await post('/api/bind/propose', {
-      mask: maskName, file: fs.value, sheet: curSheet,
-      row: rowIdx, col: colIdx, field: selField,
-    });
-    if (r.error) {
-      p.innerHTML = `<div class="badge-err">${esc(r.error)}</div>`;
-      return;
-    }
-    const titles = {
-      'строка': 'Строка данных — читать эту строку',
-      'колонка': `Колонка значения${selField ? ` «${selField}»` : ''} — брать из этой колонки`,
-      'лист': 'Лист чтения — этот лист',
-      'названия': 'Название — добавить в список строк',
-    };
-    let html = `<div class="prop-head">ячейка <b>${esc(r['адрес'])}</b>` +
-      (r['примечание'] ? `, ${esc(r['примечание'])}` : '') + '</div>';
-    if (!r['предложения'].length)
-      html += '<div class="field-note">сюда ничего назначить нельзя</div>';
-    r['предложения'].forEach((pr, idx) => {
-      let trial = '';
-      if (pr.trial) {
-        if (pr.trial.error) trial = `<div class="badge-err">проба: ${esc(pr.trial.error)}</div>`;
-        else if (pr.trial.value !== undefined)
-          trial = `<div class="badge-ok">проба реальным движком: значение = <b>${esc(pr.trial.value)}</b></div>`;
-        else if (pr.trial['найдена_строка'] !== undefined)
-          trial = `<div class="badge-ok">проба: строка найдётся (№ ${pr.trial['найдена_строка']})</div>`;
-        else
-          trial = `<div class="badge-ok">проба: ок</div>`;
-      }
-      html += `<div class="prop-card">
-        <div class="prop-title">${esc(titles[pr.kind] || pr.kind)}</div>
-        <div class="prop-desc">${esc(pr.desc)}</div>
-        ${trial}
-        <button class="primary" data-i="${idx}">Применить ко всем МО</button>
-      </div>`;
-    });
-    p.innerHTML = html;
-    p.querySelectorAll('button.primary').forEach(b => {
-      b.onclick = () => {
-        const pr = r['предложения'][+b.dataset.i];
-        applyPatch(pr['patch_full'], pr);
-      };
-    });
-  }
-
-  async function applyPatch(patch, pr) {
-    // базу не трогаем: сначала спросим имя профиля-наследника
-    const cur = (STATE.profiles || []).find(p => p['имя'] === STATE.profile);
-    const isInherited = cur && cur['база'] && cur['база'] !== '-';
-    if (!isInherited) {
-      const name = await askProfileName();
-      if (!name) return;
-      const cr = await post('/api/profiles/create', {
-        name, base: STATE.profile,
-        'описание': pr ? 'правки эмулятора' : '',
-      });
-      if (cr.error) { toast(cr.error, true); return; }
-      await doApply(patch, name);
-      return;
-    }
-    await doApply(patch, STATE.profile);
-  }
-
-  async function doApply(patch, profile) {
-    const rr = await post('/api/bind/apply', { patch, profile });
-    if (rr.error || !rr.ok) { toast(rr.error || 'не применилось', true); return; }
-    GRIDS = {};
-    for (const [k, g] of Object.entries(rr.grids || {})) GRIDS[k] = g;
-    STATE = await api('/api/state');
-    fillHeader();
-    renderTabs();
-    renderReport(CUR_REPORT);
-    const errs = Object.entries(GRIDS).filter(([, g]) => g.error);
-    status(errs.length
-      ? `Пересчитано с ошибками: ${errs.map(([k]) => k).join(', ')} — ${errs[0][1].error}`
-      : `Пересчитано: ${Object.keys(GRIDS).length} отчётов, профиль «${profile}»`,
-      errs.length > 0);
-    if (CUR_CELL) await showLineage(CUR_CELL);
-    $('modal').classList.add('hidden');
-    toast('Профиль «' + profile + '» обновлён, отчёты пересчитаны');
-  }
-
   await loadSheet();
-  closeModalHook();
 }
 
-function closeModalHook() {
-  $('modal').onclick = e => {
-    if (e.target === $('modal')) $('modal').classList.add('hidden');
+function renderFieldSelect(fields, field) {
+  const old = document.getElementById('labField');
+  if (old) old.remove();
+  if (!fields || fields.length < 2) return;
+  const lab = document.createElement('label');
+  lab.id = 'labField';
+  lab.innerHTML = `Поле <select id="selField" title="какое поле берём из колонки"></select>`;
+  const note = document.querySelector('#srcControls .mo-note');
+  if (note) $('srcControls').insertBefore(lab, note);
+  else $('srcControls').appendChild(lab);
+  const sel = lab.querySelector('select');
+  for (const k of fields) {
+    const o = document.createElement('option');
+    o.value = k; o.textContent = k;
+    sel.appendChild(o);
+  }
+  if (field) sel.value = field;
+  sel.onchange = () => { SRC.field = sel.value; paintGrid(); };
+}
+
+async function loadSheet() {
+  const fname = SRC.file;
+  // желаемый лист: выбранный ранее или лист маски — просим его сразу
+  const want = SRC.sheet || SRC.maskCfg['лист'] || null;
+  const sh = await api('/api/sheet?file=' + encodeURIComponent(fname)
+    + (want ? '&sheet=' + encodeURIComponent(want) : ''));
+  if (sh.error) { $('srcGrid').innerHTML = esc(sh.error); return; }
+  const ss = $('selSheet');
+  ss.innerHTML = '';
+  for (const s of sh.sheets) {
+    const o = document.createElement('option');
+    o.value = s; o.textContent = s;
+    ss.appendChild(o);
+  }
+  SRC.sheet = sh.sheet;      // лист, который реально прочитан (want или первый)
+  ss.value = SRC.sheet;
+  SRC.grid = sh.grid;
+  paintGrid();
+}
+
+$('selSheet').onchange = async () => {
+  SRC.sheet = $('selSheet').value;
+  await loadSheet();
+};
+
+function highlightSet() {
+  /* ячейки для подсветки «сейчас» в текущем файле/листе:
+     {row-col: true} из CUR_HIGHLIGHTS (все маски, попавшие в ячейку). */
+  const set = {};
+  for (const h of CUR_HIGHLIGHTS) {
+    const c = h.cell || {};
+    if (c.sheet && SRC.sheet && String(c.sheet) !== String(SRC.sheet)) continue;
+    if (c.file && SRC.file && c.file !== SRC.file) continue;
+    if (c.row != null && c.col != null) set[c.row + '-' + c.col] = true;
+    for (const cc of (h.cells || [])) set[cc.row + '-' + cc.col] = true;
+  }
+  return set;
+}
+
+function paintGrid() {
+  const g = SRC && SRC.grid;
+  const div = $('srcGrid');
+  if (!g || g.error) { div.innerHTML = esc((g && g.error) || 'пусто'); return; }
+  const nCols = Math.max(g.total_cols || 0, 12);
+  const rows0 = g.rows[0] || [];
+  const nColsShow = Math.min(nCols, rows0.length || 12);
+  const t = document.createElement('table');
+  t.className = 'excel';
+
+  // ширины колонок — по содержимому, чтобы даты/текст не обрезались
+  const chars = g.col_chars || [];
+  const trh = document.createElement('tr');
+  trh.appendChild(Object.assign(document.createElement('th'),
+    { className: 'corner' }));
+  for (let c = 0; c < nColsShow; c++) {
+    const th = document.createElement('th');
+    th.textContent = colLetter(c);
+    if (chars[c]) th.style.minWidth = Math.min(chars[c] * 8.6 + 16, 560) + 'px';
+    trh.appendChild(th);
+  }
+  t.appendChild(trh);
+
+  const now = highlightSet();
+
+  // подсветки текущей привязки маски
+  const mask = SRC.maskCfg;
+  const keyCols = (mask['строка'] || {})['колонки'] || [];
+  const valCols = Object.entries(mask['колонки'] || {})
+    .filter(([k]) => !SRC.field || k === SRC.field || Object.keys(mask['колонки']).length === 1)
+    .map(([k, v]) => ({ f: k, c: typeof v === 'object' ? v['колонка'] : v }));
+
+  let scrolled = false;
+  g.rows.forEach((row, i) => {
+    const tr = document.createElement('tr');
+    tr.appendChild(Object.assign(document.createElement('td'),
+      { className: 'rownum', textContent: i + 1 }));
+    row.forEach((v, c) => {
+      const td = document.createElement('td');
+      td.className = 'cellv';
+      td.textContent = v;
+      if (chars[c]) td.style.minWidth = Math.min(chars[c] * 8.6 + 16, 560) + 'px';
+      if (keyCols.includes(c)) td.classList.add('key');
+      for (const vc of valCols)
+        if (vc.c === c) { td.classList.add('valcol'); td.title = 'поле «' + vc.f + '»'; }
+      if (now[i + '-' + c]) {
+        td.classList.add('now');
+        td.title = 'отсюда берутся данные сейчас';
+      }
+      td.onclick = () => {
+        t.querySelectorAll('td.hl').forEach(x => x.classList.remove('hl'));
+        td.classList.add('hl');
+        setStep(2);
+        propose(i, c);
+      };
+      tr.appendChild(td);
+    });
+    t.appendChild(tr);
+  });
+  div.innerHTML = '';
+  div.appendChild(t);
+  if (g.total_rows > g.rows.length)
+    div.insertAdjacentHTML('beforeend',
+      `<div class="field-note">показаны первые ${g.rows.length} из ${g.total_rows} строк</div>`);
+
+  // автопрокрутка к месту, откуда берутся данные
+  const firstNow = div.querySelector('td.now');
+  if (firstNow) {
+    setTimeout(() => firstNow.scrollIntoView(
+      { block: 'center', inline: 'center' }), 60);
+  }
+}
+
+/* ================= предложение правки и применение ================= */
+
+async function propose(rowIdx, colIdx) {
+  const p = $('srcProposal');
+  p.innerHTML = '<div class="field-note">думаю…</div>';
+  const r = await post('/api/bind/propose', {
+    mask: SRC.mask, file: SRC.file, sheet: SRC.sheet,
+    row: rowIdx, col: colIdx, field: SRC.field,
+  });
+  if (r.error) {
+    p.innerHTML = `<div class="badge-err">${esc(r.error)}</div>`;
+    return;
+  }
+  const titles = {
+    'строка': 'Строка данных — читать эту строку',
+    'колонка': `Колонка значения${SRC.field ? ` «${SRC.field}»` : ''} — брать из этой колонки`,
+    'лист': 'Лист чтения — этот лист',
+    'названия': 'Название — добавить в список строк',
   };
-}
-
-/* имя профиля-наследника при первой правке базы */
-function askProfileName() {
-  return new Promise(resolve => {
-    $('modalTitle').textContent = 'Название нового профиля';
-    $('modalBody').innerHTML = `
-      <div class="field-note">Базовый профиль нельзя портить. Правки сохранятся
-      в новый профиль-наследник (файл profiles/&lt;имя&gt;.json рядом с программой).</div>
-      <div class="fm"><label>Название профиля
-        <input id="npName" placeholder="например, Ф7-2027-правки">
-      </label></div>`;
-    $('modalActions').innerHTML = `
-      <button class="primary" id="npOk">Создать и применить</button>
-      <button class="ghost" id="npCancel">Отмена</button>`;
-    $('npOk').onclick = () => resolve($('npName').value.trim() || null);
-    $('npCancel').onclick = () => resolve(null);
-    $('npName').focus();
+  let html = `<div class="prop-head">ячейка <b>${esc(r['адрес'])}</b>` +
+    (r['примечание'] ? `, ${esc(r['примечание'])}` : '') + '</div>';
+  if (!r['предложения'].length)
+    html += '<div class="field-note">сюда ничего назначить нельзя</div>';
+  r['предложения'].forEach((pr, idx) => {
+    let trial = '';
+    if (pr.trial) {
+      if (pr.trial.error) trial = `<div class="badge-err">проба: ${esc(pr.trial.error)}</div>`;
+      else if (pr.trial.value !== undefined)
+        trial = `<div class="badge-ok">проба реальным движком: значение = <b>${esc(pr.trial.value)}</b></div>`;
+      else if (pr.trial['найдена_строка'] !== undefined)
+        trial = `<div class="badge-ok">проба: строка найдётся (№ ${pr.trial['найдена_строка']})</div>`;
+      else
+        trial = `<div class="badge-ok">проба: ок</div>`;
+    }
+    html += `<div class="prop-card">
+      <div class="prop-title">${esc(titles[pr.kind] || pr.kind)}</div>
+      <div class="prop-desc">${esc(pr.desc)}</div>
+      ${trial}
+      <button class="primary" data-i="${idx}">Применить ко всем МО</button>
+    </div>`;
+  });
+  p.innerHTML = html;
+  p.querySelectorAll('button.primary').forEach(b => {
+    b.onclick = () => {
+      const pr = r['предложения'][+b.dataset.i];
+      applyPatch(pr['patch_full']);
+    };
   });
 }
+
+async function applyPatch(patch) {
+  const cur = (STATE.profiles || []).find(p => p['имя'] === STATE.profile);
+  const isInherited = cur && cur['база'] && cur['база'] !== '-';
+  let profile = STATE.profile;
+  let created = null;
+  if (!isInherited) {
+    // базовый профиль не портим: автоматически создаём файл-наследник
+    const name = STATE.profile + '-правки';
+    const cr = await post('/api/profiles/create', {
+      name, base: STATE.profile,
+      'описание': 'правки, сделанные в эмуляторе',
+    });
+    if (cr.error && !String(cr.error).includes('уже существует')) {
+      toast(cr.error, true);
+      return;
+    }
+    if (!cr.error) created = name;
+    profile = name;
+  }
+  await doApply(patch, profile, created);
+}
+
+async function doApply(patch, profile, created) {
+  const rr = await post('/api/bind/apply', { patch, profile });
+  if (rr.error || !rr.ok) { toast(rr.error || 'не применилось', true); return; }
+  GRIDS = {};
+  for (const [k, g] of Object.entries(rr.grids || {})) GRIDS[k] = g;
+  STATE = await api('/api/state');
+  fillHeader();
+  renderTabs();
+  renderReport(CUR_REPORT);
+  showView('report');
+  setStep(3);
+  const errs = Object.entries(GRIDS).filter(([, g]) => g.error);
+  status(errs.length
+    ? `Пересчитано с ошибками: ${errs.map(([k]) => k).join(', ')} — ${errs[0][1].error}`
+    : `Пересчитано: ${Object.keys(GRIDS).length} отчётов, профиль «${profile}»`,
+    errs.length > 0);
+  if (CUR_CELL) await selectCell(CUR_CELL, false);
+  toast(created
+    ? `Создан профиль «${created}»: правка сохранена в файл и применена ко всем МО`
+    : `Правка сохранена в профиль «${profile}» и применена ко всем МО`);
+  setStep(1);
+}
+
+$('btnBack').onclick = () => showView('report');
 
 /* ================= профиль: дельта, откат ================= */
 
@@ -704,9 +859,10 @@ async function doUndo() {
     for (const [k, g] of Object.entries(r.grids || {})) GRIDS[k] = g;
     renderTabs();
     renderReport(CUR_REPORT);
+    showView('report');
     STATE = await api('/api/state');
     fillHeader();
-    if (CUR_CELL) await showLineage(CUR_CELL);
+    if (CUR_CELL) await selectCell(CUR_CELL, false);
     toast('Откат выполнен');
   };
 }
@@ -719,7 +875,7 @@ async function dlgFolder(which) {
     ? 'Папка текущих исходников' : 'Папка годовых исходников';
   $('modalBody').innerHTML = `<div class="browse-list" id="bl"></div>`;
   $('modalActions').innerHTML = `
-    <input id="bpManual" placeholder="или вставьте путь вручную" style="flex:1;padding:6px 8px;border:1px solid #d8dee6;border-radius:4px">
+    <input id="bpManual" placeholder="или вставьте путь вручную" style="flex:1;padding:7px 9px;border:1px solid #d8dee6;border-radius:4px">
     <button class="primary" id="bpOk">Выбрать</button>
     <button class="ghost" id="bpCancel">Отмена</button>`;
   $('modal').classList.remove('hidden');
