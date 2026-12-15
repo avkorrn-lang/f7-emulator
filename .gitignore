@@ -5,3 +5,8 @@ dist/
 logs/
 Отчёты/
 *.zip
+
+# эмулятор
+editor_settings.json
+Отчёты_эмулятора/
+F7_Editor_v3.0_portable.zip

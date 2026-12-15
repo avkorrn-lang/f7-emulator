@@ -1,0 +1,54 @@
+name: build-editor
+on:
+  push:
+    branches: [editor]
+  workflow_dispatch:
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Зависимости
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+      - name: Самотест движка
+        run: python selftest.py
+      - name: Самотест эмулятора
+        run: python emulator/selftest_emu.py
+      - name: Сборка exe эмулятора
+        run: pyinstaller --noconfirm --clean build_editor.spec
+      - name: Портативный архив эмулятора
+        run: python tools/make_zip_editor.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: F7-Editor-portable-win64
+          path: F7_Editor_v3.0_portable.zip
+      - name: Релиз эмулятора
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.0.0
+          name: 'Эмулятор Ф7 v3.0 — графический редактор отчётов (Windows)'
+          body: 'Распаковать в любую папку и запустить Эмулятор_Ф7.exe — откроется браузер с эмулятором. Python и библиотеки не нужны. Смотреть происхождение любой ячейки отчёта (клик по ячейке — граф), менять привязки кликами по исходникам — правки пишутся в новый профиль-наследник (profiles/*.json), база не трогается.'
+          files: F7_Editor_v3.0_portable.zip
+      - name: Лог ошибки (в issue)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh run view $env:GITHUB_RUN_ID --log-failed > failed.log 2>&1
+          $log = Get-Content failed.log -Raw
+          if (-Not $log) { $log = 'лог недоступен' }
+          if ($log.Length -gt 60000) { $log = $log.Substring(0, 60000) }
+          $log | Out-File -Encoding utf8 body.md
+          gh issue create --title "Сборка эмулятора не удалась (run $env:GITHUB_RUN_ID)" --body-file body.md

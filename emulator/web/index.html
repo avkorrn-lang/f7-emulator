@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Эмулятор Ф7 — происхождение данных</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand">Эмулятор Ф7</div>
+  <div class="controls">
+    <label>Профиль
+      <select id="selProfile" title="Редакция профиля"></select>
+    </label>
+    <button id="btnNewProfile" class="ghost">+ Новый</button>
+    <button id="btnDelta" class="ghost" title="JSON-дельта активного профиля (чем отличается от базы)">Δ</button>
+    <button id="btnUndo" class="ghost" title="Откатить последнюю правку">↶ Откат</button>
+    <label>Текущие
+      <input id="inpCurrent" class="path" placeholder="папка с исходниками Ф7" readonly>
+      <button id="btnPickCurrent" class="mini" title="Выбрать папку">…</button>
+    </label>
+    <label>Годовые
+      <input id="inpYearly" class="path" placeholder="папка годовых (если нужна)" readonly>
+      <button id="btnPickYearly" class="mini" title="Выбрать папку">…</button>
+    </label>
+    <label>Месяц <input id="inpMonth" type="number" min="1" max="12" value="11" style="width:3.2em"></label>
+    <label>Год <input id="inpYear" type="number" min="2000" max="2100" value="2026" style="width:4.5em"></label>
+    <button id="btnRecalc" class="primary">Пересчитать</button>
+    <button id="btnFolder" class="ghost" title="Папка с готовыми файлами отчётов">Отчёты</button>
+    <button id="btnExit" class="ghost" title="Остановить эмулятор">Выход</button>
+  </div>
+</header>
+
+<div id="statusline"></div>
+
+<div id="main">
+  <section id="left">
+    <nav id="tabs"></nav>
+    <div id="reportWrap">
+      <div id="reportTitle"></div>
+      <div id="reportHint">Выберите папку исходников и нажмите «Пересчитать». Кликните по любой ячейке отчёта — увидите, откуда она взялась.</div>
+      <div id="report" class="report-table"></div>
+      <div id="reportMeta"></div>
+    </div>
+  </section>
+  <aside id="right">
+    <div class="panel-title">Происхождение ячейки</div>
+    <div id="cellHead"></div>
+    <div id="graphWrap">
+      <svg id="graph"></svg>
+    </div>
+    <div id="legend"></div>
+    <div id="nodeDetails"></div>
+  </aside>
+</div>
+
+<!-- модальные окна -->
+<div id="modal" class="modal-back hidden">
+  <div class="modal" id="modalBox">
+    <div class="modal-title" id="modalTitle"></div>
+    <div id="modalBody"></div>
+    <div class="modal-actions" id="modalActions"></div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script src="graph.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
