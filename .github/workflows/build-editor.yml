@@ -1,7 +1,7 @@
 name: build-editor
 on:
   push:
-    branches: [наши-правки]
+    branches: [main]
   workflow_dispatch:
 jobs:
   build-windows:
