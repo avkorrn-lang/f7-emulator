@@ -32,6 +32,7 @@ def main():
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument('--no-browser', action='store_true')
+    ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=None)
     args = ap.parse_args()
 
@@ -39,9 +40,9 @@ def main():
     if args.port:
         from http.server import ThreadingHTTPServer
         from emulator.server import Handler
-        httpd = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-        url = 'http://127.0.0.1:%d/' % args.port
-        print(url)
+        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+        url = 'http://%s:%d/' % (args.host, args.port)
+        print(url, flush=True)
         if not args.no_browser:
             import webbrowser
             webbrowser.open(url)
