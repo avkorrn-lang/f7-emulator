@@ -1,0 +1,62 @@
+name: Windows branch build
+
+on:
+  push:
+    branches:
+      - feature/f7-dual-editions
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+      - name: Run regression tests
+        run: |
+          python selftest.py
+          python emulator/selftest_emu.py
+          python -m unittest -v test_dual_editions
+      - name: Build generator and emulator
+        run: |
+          pyinstaller --noconfirm --clean build.spec
+          pyinstaller --noconfirm --clean build_editor.spec
+      - name: Smoke test packaged applications
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $generator = Resolve-Path 'dist/Ф7_Генератор'
+          $emulator = Resolve-Path 'dist/Эмулятор_Ф7'
+          if (-not (Test-Path (Join-Path $generator 'Ф7_Генератор.exe'))) {
+            throw 'Generator executable missing'
+          }
+          if (-not (Test-Path (Join-Path $emulator 'Эмулятор_Ф7.exe'))) {
+            throw 'Emulator executable missing'
+          }
+          foreach ($dir in @($generator, $emulator)) {
+            foreach ($required in @('profiles', 'templates', 'СправочникМКБ.xlsx', 'Шаблон.xlsx')) {
+              if (-not (Test-Path (Join-Path $dir $required))) {
+                throw "Packaged dependency missing: $required in $dir"
+              }
+            }
+          }
+      - name: Create full distribution ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path 'dist/Ф7_Генератор','dist/Эмулятор_Ф7' -DestinationPath 'F7-Windows-portable.zip'
+          Get-Item 'F7-Windows-portable.zip' | Format-List Name,Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: F7-Windows-portable
+          path: F7-Windows-portable.zip
+          if-no-files-found: error
