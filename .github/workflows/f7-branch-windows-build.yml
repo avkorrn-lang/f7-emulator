@@ -31,32 +31,48 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean build.spec
           pyinstaller --noconfirm --clean build_editor.spec
-      - name: Smoke test packaged applications
+      - name: Prepare and smoke test extracted distribution
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $generator = Resolve-Path 'dist/Ф7_Генератор'
+          $generator = Resolve-Path 'dist/Генератор_Ф7'
           $emulator = Resolve-Path 'dist/Эмулятор_Ф7'
-          if (-not (Test-Path (Join-Path $generator 'Ф7_Генератор.exe'))) {
-            throw 'Generator executable missing'
+          foreach ($required in @('profiles', 'config', 'custom_mapping.json', 'СправочникМКБ.xlsx', 'Шаблон.xlsx')) {
+            if (-not (Test-Path (Join-Path $generator $required))) { throw "Generator dependency missing: $required" }
           }
-          if (-not (Test-Path (Join-Path $emulator 'Эмулятор_Ф7.exe'))) {
-            throw 'Emulator executable missing'
+          foreach ($required in @('profiles', 'custom_mapping.json', 'СправочникМКБ.xlsx', 'Шаблон.xlsx')) {
+            if (-not (Test-Path (Join-Path $emulator $required))) { throw "Emulator dependency missing: $required" }
           }
-          foreach ($dir in @($generator, $emulator)) {
-            foreach ($required in @('profiles', 'templates', 'СправочникМКБ.xlsx', 'Шаблон.xlsx')) {
-              if (-not (Test-Path (Join-Path $dir $required))) {
-                throw "Packaged dependency missing: $required in $dir"
-              }
+          $zip = Join-Path $env:RUNNER_TEMP 'F7-Windows-portable.zip'
+          Compress-Archive -Path $generator, $emulator -DestinationPath $zip
+          $clean = Join-Path $env:RUNNER_TEMP 'F7-smoke-clean'
+          Expand-Archive -Path $zip -DestinationPath $clean
+          $gui = Start-Process -FilePath (Join-Path $clean 'Генератор_Ф7/Генератор_Ф7.exe') -WorkingDirectory (Join-Path $clean 'Генератор_Ф7') -PassThru
+          try {
+            Start-Sleep -Seconds 8
+            $gui.Refresh()
+            if ($gui.HasExited) { throw "Generator exited during startup, code $($gui.ExitCode)" }
+          } finally {
+            if (-not $gui.HasExited) { Stop-Process -Id $gui.Id -Force }
+          }
+          $emuExe = Join-Path $clean 'Эмулятор_Ф7/Эмулятор_Ф7.exe'
+          $emu = Start-Process -FilePath $emuExe -ArgumentList @('--no-browser','--port','18765') -WorkingDirectory (Join-Path $clean 'Эмулятор_Ф7') -PassThru
+          try {
+            $response = $null
+            for ($i=0; $i -lt 30; $i++) {
+              try { $response = Invoke-RestMethod 'http://127.0.0.1:18765/api/state' -TimeoutSec 2; break } catch { Start-Sleep -Seconds 1 }
             }
+            if (-not $response) { throw 'Emulator API did not respond' }
+            $names = @($response.profiles | ForEach-Object { $_.'имя' })
+            foreach ($edition in @('Ф7-2026','ФСН-7')) {
+              if ($names -notcontains $edition) { throw "Profile missing from API: $edition" }
+            }
+          } finally {
+            if (-not $emu.HasExited) { Stop-Process -Id $emu.Id -Force }
           }
-      - name: Create full distribution ZIP
-        shell: pwsh
-        run: |
-          Compress-Archive -Path 'dist/Ф7_Генератор','dist/Эмулятор_Ф7' -DestinationPath 'F7-Windows-portable.zip'
-          Get-Item 'F7-Windows-portable.zip' | Format-List Name,Length
+          Get-Item $zip | Format-List Name,Length
       - uses: actions/upload-artifact@v4
         with:
           name: F7-Windows-portable
-          path: F7-Windows-portable.zip
+          path: ${{ runner.temp }}/F7-Windows-portable.zip
           if-no-files-found: error
