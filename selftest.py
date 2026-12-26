@@ -57,89 +57,85 @@ MO_DATA = {
 DISTRICT_FILES_FOR_SUM = ['Башмаковский', 'Бековский', 'Кузнецкий_г_кузнецк',
                           'Нижнеломовский', 'Мсч_59', 'Пенза']
 
+# Номер 2200, подпись, МКБ, всего, IV, выявлено и умерло (лист 2100), стадия I.
 CODE_ROWS = [
-    ('06', 'ЗНО губы', 'C00', 5, 1, 4, 0),
-    ('07', 'ЗНО полости рта', 'C01-C09', 6, 2, 5, 0),
-    ('08', 'ЗНО глотки', 'C10', 3, 1, 2, 0),
-    ('09', 'ЗНО глотки прочие', 'C11-C13', 4, 1, 3, 0),
-    ('10', 'ЗНО пищевода', 'C15', 7, 3, 5, 1),
-    ('11', 'ЗНО желудка', 'C16', 20, 6, 15, 2),
-    ('12', 'ЗНО ободочной кишки', 'C18', 15, 4, 12, 1),
-    ('13', 'ЗНО прямой кишки', 'C19', 8, 2, 6, 1),
-    ('14', 'ЗНО прямой кишки прочие', 'C20, C21', 6, 2, 4, 0),
-    ('15', 'ЗНО печени', 'C22', 9, 3, 7, 2),
-    ('16', 'ЗНО поджел. железы', 'C25', 5, 2, 4, 1),
-    ('17', 'ЗНО гортани', 'C32', 4, 1, 3, 0),
-    ('18', 'ЗНО легкого', 'C33, C34', 30, 10, 22, 3),
-    ('19', 'ЗНО молочной железы', 'C50', 40, 8, 30, 2),
-    ('20', 'ЗНО шейки матки', 'C53', 25, 5, 18, 1),
-    ('21', 'ЗНО предстат. железы', 'C61', 18, 5, 14, 2),
-    ('22', 'Прочие злокачественные новообразования', 'C97', 12, 4, 9, 1),
-]
-VISUAL_ROWS = [
-    ('Губа', 4, 2),
-    ('Полость рта', 6, 3),
-    ('Прямая кишка, анус и анальный канал', 8, 4),
-    ('Молочная железа', 40, 20),
-    ('Шейка матки', 25, 12),
-    ('Щитовидная железа', 7, 3),
-    ('Меланома кожи', 3, 1),
-    ('Другие новообразования кожи', 5, 2),
+    (4, 'Губа', 'C00', 5, 1, 4, 0, 2),
+    (5, 'Полость рта', 'C01-C09', 6, 2, 5, 0, 3),
+    (6, 'Ротоглодка', 'C10', 3, 1, 2, 0, 1),
+    (7, 'ЗНО глотки прочие', 'C11-C13', 4, 1, 3, 0, 0),
+    (8, 'ЗНО пищевода', 'C15', 7, 3, 5, 1, 0),
+    (9, 'ЗНО желудка', 'C16', 20, 6, 15, 2, 0),
+    (10, 'ЗНО ободочной кишки', 'C18', 15, 4, 12, 1, 0),
+    (11, 'Ректосигмоидное соединение', 'C19', 8, 2, 6, 1, 0),
+    (12, 'Прямая кишка, анус и анальный канал', 'C20, C21', 6, 2, 4, 0, 4),
+    (13, 'ЗНО печени', 'C22', 9, 3, 7, 2, 0),
+    (14, 'ЗНО поджел. железы', 'C25', 5, 2, 4, 1, 0),
+    (15, 'ЗНО гортани', 'C32', 4, 1, 3, 0, 0),
+    (16, 'ЗНО легкого', 'C33, C34', 30, 10, 22, 3, 0),
+    (18, 'Меланома кожи', 'C43', 3, 0, 2, 1, 1),
+    (19, 'Другие новообразования кожи', 'C44', 5, 0, 2, 0, 2),
+    (21, 'Молочная железа', 'C50', 40, 8, 30, 2, 20),
+    (22, 'Шейка матки', 'C53', 25, 5, 18, 1, 12),
+    (25, 'ЗНО предстат. железы', 'C61', 18, 5, 14, 2, 0),
+    (28, 'Глаз и его придаточный аппарат', 'C69', 3, 0, 1, 0, 2),
+    (29, 'Щитовидная железа', 'C73', 7, 0, 2, 0, 3),
+    (30, 'Прочие визуальные локализации', 'C51, C52, C60, C62, C63.2', 9, 1, 5, 0, 5),
 ]
 
 
-def make_workbook(t2200, t2100, d2120, shift=False, d2000=(0, 0)):
-    """shift=True -> a '2027 form': the totals row of sheet 2200 is
-    shifted right by one column (an extra empty column D)."""
+def make_workbook(t2200, t2100, d2120, shift=False, d2000=(0, 0), modern=False, label=None):
+    """Синтетическая форма с настоящими ключами строк и заведомо разными подгруппами."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = '2100'
-    ws.append(['Форма №7, лист 2100'])
+    if modern:
+        params = wb.create_sheet('Параметры')
+        params.append(['Район', 'все'])
+        params.append(['Разбить по', 'Район'])
+        if label:
+            params.append(['Срез', label])
+    ws.append(['Основные сведения о диагнозах' if modern else 'Форма №7, лист 2100'])
     ws.append([])
-    ws.append([])
-    ws.append(['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'])
+    if not modern:
+        ws.append([])
+    ws.append(list('123456789'))
+    total_code = 'C00-C96' if modern else 'C00-96'
     d, u1g, sost, sost5 = t2100
-    ws.append([TOTAL, '01', 'C00-96', None, d, None, u1g, sost, sost5, None])
-    ws.append(['ЗНО у детей в возрасте 0-14 лет', '02', 'C00-96', None, 2, None, 0, 3, 1, None])
-    ws.append(['ЗНО у детей в возрасте 0-17 лет', '03', 'C00-96', None, 1, None, 0, 2, 1, None])
-    ws.append(['ЗНО у сельских жителей (18 лет и старше)', '04', 'C00-96', None, 3, None, 0, 4, 2, None])
-    ws.append(['ЗНО у городских жителей', '05', 'C00-96', None, 4, None, 0, 5, 2, None])
-    ws.append(['ЗНО из них доп. строка', '36', 'C00-96', None, 7, None, 0, 1, 0, None])
-    for num, name, code, vd, vj, ve, vg in CODE_ROWS:
-        ws.append([name, num, code, None, ve, None, vg, None, None, None])
+    ws.append([TOTAL, '01', total_code, None, d, None, u1g, sost, sost5])
+    ws.append(['У детей', '02', total_code, None, 123, None, 77])
+    ws.append(['У сельских жителей', '04', total_code, None, 321, None, 88])
     ws0 = wb.create_sheet('2000')
     ws0.append(['Форма №7, лист 2000'])
-    ws0.append([])
-    ws0.append([])
     ws0.append(['1', '2', '3', '4', '5'])
-    # реальная раскладка листа 2000 (из проверенного старого конфига):
-    # название разорвано на две строки, пол в B, номер в C, значение в E (инд. 4)
-    d2000_m, d2000_f = d2000
-    ws0.append(['Злокачественные', 'М', '01', None, d2000_m])
-    ws0.append(['новообразования -всего', 'Ж', '02', None, d2000_f])
+    ws0.append(['Злокачественные новообразования -всего' if modern else 'Злокачественные',
+                'М', '01', 'C00-96', d2000[0]])
+    ws0.append([None if modern else 'новообразования -всего', 'Ж', '02', None, d2000[1]])
+    if modern:
+        ws0.merge_cells('A3:A4')
+    else:
+        ws0.append(list('12345'))
+        ws0.append(['Следующая страница', 'М', '31', 'C23, C24', 4])
     ws2 = wb.create_sheet('2200')
     ws2.append(['Форма №7, лист 2200'])
-    ws2.append([])
-    ws2.append([])
-    ws2.append(['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11'])
+    ws2.append([str(i) for i in range(1, 11)])
     zno, prof, st1, st2, st3, st4 = t2200
-    if shift:
-        ws2.append([TOTAL, '01', 'C00-96', None, zno, prof, None, st1, st2, st3, st4])
-    else:
-        ws2.append([TOTAL, '01', 'C00-96', zno, prof, None, st1, st2, st3, st4])
-    ws2.append(['у детей в возрасте 0-14 лет', '02', 'C00-96', 3, 0, None, 1, 1, 1, 0, None])
-    ws2.append(['у детей в возрасте 0-17 лет', '03', 'C00-96', 4, 0, None, 2, 1, 1, 1, None])
-    ws2.append(['у сельских жителей (18 лет и старше)', '04', 'C00-96', 10, 1, None, 5, 2, 2, 1, None])
-    for name, dv, g1 in VISUAL_ROWS:
-        ws2.append([name, '07', 'C00', dv, None, None, g1, None, None, None, None])
-    for num, name, code, vd, vj, ve, vg in CODE_ROWS:
-        ws2.append([name, num, code, vd, None, None, None, None, None, vj, None])
+    ws2.append([TOTAL, '01', total_code] + ([None] if shift else []) +
+               [zno, prof, None, st1, st2, st3, st4])
+    ws2.append(['у детей', '02', total_code, 3, 0, None, 1, 1, 1, 0])
+    for num, name, code, vd, vj, ve, vg, first in CODE_ROWS:
+        if modern:
+            name = {6: 'Ротоглотки', 11: 'Прямая кишка',
+                    12: 'Ректосигмоидное соединение, анус',
+                    30: 'Прочие визуальные'}.get(num, name)
+            code = {12: 'C20-C21', 30: 'C51,C52,C60,C62,C63.2'}.get(num, code)
+        n = num + int(num >= 29 and modern)
+        ws2.append([name, f'{n:02}', code, vd, None, None, first, None, None, vj])
+        ws.append([name, f'{num + 3 + int(num >= 29):02}', code, None, ve, None, vg])
+    ws.append(['Прочие', '40', total_code, None, 987, None, 99])
     ws3 = wb.create_sheet('2120')
     ws3.append(['Лист 2120'])
-    ws3.append([])
-    ws3.append([])
-    ws3.append(['1', '2', '3', '4', '5', '6'])
-    ws3.append([d2120, None, None, None, None, None])
+    ws3.append(list('123456'))
+    ws3.append([d2120, 0, 0, 0, 0, 0])
     return wb
 
 
@@ -359,9 +355,9 @@ def scenario_converter(profile):
                 os.path.join(messy, MESSY_NAMES['Пензенская_область'][0]))
     shutil.copy(os.path.join(SRC_CURRENT, 'Пензенская_область.xlsx'),
                 os.path.join(messy_y, MESSY_NAMES['Пензенская_область'][0]))
-    # нераспознаваемый файл: без окна должен быть пропущен, а не уронить всё
+    # нераспознаваемый файл: строгий режим обязан отказать
     garbage = os.path.join(messy, 'неизвестный файл.xls')
-    wb_to_xls(make_workbook(*MO_DATA['Башмаковский'].values()), garbage)
+    wb_to_xls(make_workbook(**MO_DATA['Башмаковский']), garbage)
 
     # ручные назначения (как копит пользователь в custom_mapping.json)
     test_mapping = {
@@ -379,6 +375,15 @@ def scenario_converter(profile):
     try:
         conv = os.path.join(TEST, 'f_converted')
         conv_y = os.path.join(TEST, 'f_converted_y')
+        try:
+            converter.convert_folder(messy, output_folder=conv, log_callback=lambda *a: None,
+                                     strict=True)
+        except RuntimeError as exc:
+            if 'неизвестный файл.xls' not in str(exc):
+                raise
+        else:
+            raise SystemExit('STRICT CONVERTER FAILED: пропущено неизвестное имя')
+        os.remove(garbage)
         converter.convert_folder(
             messy, output_folder=conv, log_callback=lambda *a: None,
             parent_window=None, strict=True)
@@ -396,13 +401,12 @@ def scenario_converter(profile):
         print('     получено: ', got)
         raise SystemExit('CONVERTER FAILED')
     print('  [OK] %d файлов приведены к каноническим именам '
-          '(мусорный файл пропущен)' % len(got))
+          '(неизвестное имя остановило строгую конвертацию)' % len(got))
 
     # структурная проверка не падает на конвертированных файлах
     from structure_validator import validate_folder
-    validate_folder(conv, os.path.join(HERE, 'config',
-                                       'expected_structure.json'),
-                    log_callback=lambda *a: None)
+    if validate_folder(conv, profile=profile):
+        raise SystemExit('STRUCTURE VALIDATION FAILED')
 
     # полный конвейер на конвертированных папках
     res = pl.run_pipeline(profile, list(profile['отчёты']), HERE, conv, conv_y,
@@ -634,9 +638,7 @@ def main():
 
     print()
     print('=' * 60)
-    print('ALL SELFTETS PASSED: profile engine is identical to the old '
-          'program, the converter handles real-world file names '
-          '(.xls included) and verifications work')
+    print('ALL SELFTESTS PASSED: generation, conversion, profiles, verification')
     print('=' * 60)
 
 

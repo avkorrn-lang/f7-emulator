@@ -68,7 +68,7 @@ def apply_delta(name, patch):
     if not os.path.isfile(path):
         return False, None, 'профиль "%s" не найден' % name, None
     old = read_delta(name)
-    if not old.get('наследует'):
+    if not old.get('наследует') or name == 'ФСН-7':
         return False, None, (
             '«%s» — БАЗОВЫЙ профиль, его править нельзя (чтобы ничего не '
             'испортить). Создайте профиль-наследник кнопкой «+ Новый» и '

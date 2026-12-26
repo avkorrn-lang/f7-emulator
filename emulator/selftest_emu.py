@@ -40,6 +40,7 @@ def make_source(path, men, women):
     wb = Workbook()
     ws = wb.active
     ws.title = '2000'
+    ws.append(list('123456'))
     ws.append(['Злокачественные', 'М', '01', 'C00-96', men, 0])
     ws.append(['новообразования -всего', 'Ж', '02', None, women, 1])
     wb.save(path)
@@ -47,6 +48,8 @@ def make_source(path, men, women):
 
 def main():
     tmp = tempfile.mkdtemp(prefix='f7emu_test_')
+    state.SETTINGS_PATH = os.path.join(tmp, 'settings.json')
+    state.REPORTS_DIR = os.path.join(tmp, 'reports')
     src = os.path.join(tmp, 'src')
     os.makedirs(src)
     make_source(os.path.join(src, 'Башмаковский.xlsx'), 52, 54)
@@ -90,7 +93,7 @@ def main():
         print('C. Предложения правок по клику на ячейку (как в Excel)')
         f = os.path.join(src, 'Башмаковский.xlsx')
         mask = profile['исходники']['зно_2000_м']
-        prop, err = bindings.propose_row(mask, f, '2000', 0)
+        prop, err = bindings.propose_row(mask, f, '2000', 1)
         check(err is None and prop['patch']['строка']['значения'] ==
               ['Злокачественные', 'М', '01'],
               'propose_row: ключи из кликнутой строки')
@@ -103,10 +106,10 @@ def main():
             f, '2000', 'всего')
         check(trial.get('value') == 0.0,
               'проба реальным движком: колонка 6 → значение 0')
-        # единое предложение: клик по ячейке E1 (значение 52)
-        cell = bindings.propose_cell(mask, f, '2000', 0, 4, 'всего')
+        # единое предложение: клик по ячейке E2 (значение 52)
+        cell = bindings.propose_cell(mask, f, '2000', 1, 4, 'всего')
         kinds = [p['kind'] for p in cell['предложения']]
-        check(cell['адрес'] == 'E1', 'propose_cell: адрес ячейки E1')
+        check(cell['адрес'] == 'E2', 'propose_cell: адрес ячейки E2')
         check('строка' in kinds and 'колонка' in kinds,
               'propose_cell: есть предложения и строки, и колонки')
         col_prop = next(p for p in cell['предложения']
@@ -117,9 +120,9 @@ def main():
                                    'на том же листе')
         # сетка «как в Excel»: полная, без .0 у чисел
         sf = bindings.read_sheet_grid(f, '2000')
-        check(sf['rows'][0][4] == '52', 'сетка Excel: 52 без .0')
-        check(sf['rows'][1][4] == '54', 'сетка Excel: 54 без .0')
-        check(len(sf['rows']) == 2, 'сетка листа: 2 строки')
+        check(sf['rows'][1][4] == '52', 'сетка Excel: 52 без .0')
+        check(sf['rows'][2][4] == '54', 'сетка Excel: 54 без .0')
+        check(len(sf['rows']) == 3, 'сетка листа: 3 строки')
     finally:
         conv.cleanup()
 
@@ -192,7 +195,7 @@ def main():
                                'year': 2026, 'profile': 'Ф7-2026'})
         r = call('/api/recalc', {})
         check(r['ok'] and r['grids']['зно']['error'] is None,
-              'POST /api/recalc: все отчёты построены')
+              'POST /api/recalc: отчёт ЗНО построен')
         lin = call('/api/lineage?' + urllib.parse.urlencode(
             {'key': 'зно', 'row': 1, 'col': 1}))
         check(lin['tree']['value'] == 106.0,
@@ -202,7 +205,7 @@ def main():
         # предложение по клику на ячейку через HTTP
         pr = call('/api/bind/propose', {
             'mask': 'зно_2000_м', 'file': 'Башмаковский.xlsx',
-            'sheet': '2000', 'row': 0, 'col': 4, 'field': 'всего'})
+            'sheet': '2000', 'row': 1, 'col': 4, 'field': 'всего'})
         kinds = [p['kind'] for p in pr['предложения']]
         check('строка' in kinds and 'колонка' in kinds,
               'POST /api/bind/propose: предложения по клику')

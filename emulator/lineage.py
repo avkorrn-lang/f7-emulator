@@ -68,17 +68,10 @@ def _code_traces(run, rep, district):
     return out
 
 
-def _file_node(e, rep, tl, yearly_prefix=None):
-    """Узел исходного файла (с сырым именем, если известно)."""
-    raw = tl.original_name(os.path.basename(e['file']))
-    if yearly_prefix and os.path.dirname(e['file']) == yearly_prefix:
-        where = 'годовая папка'
-    else:
-        where = 'текущая папка'
-    return _node('файл', raw, details={
-        'каноническое имя': os.path.basename(e['file']),
-        'папка': where,
-    })
+def _file_node(e, rep, tl):
+    where = 'годовая папка' if e['period'] == 'yearly' else 'текущая папка'
+    return _node('файл', e['raw_name'], details={
+        'каноническое имя': e['name'], 'папка': where, 'редакция': e['edition']})
 
 
 def _mask_node(profile, mask_name):
@@ -120,18 +113,22 @@ def _field_tree(profile, rep, run, field, district):
     if isinstance(ref, dict) and ref.get('агрегат') == 'сумма':
         return _agg_tree(run, rep, ref, district)
     src_name, _, col_name = str(ref).partition('.')
-    mask = profile['исходники'].get(src_name)
+    annual = field in годовые
+    sources = run['annual_sources'] if annual else profile['исходники']
+    mask = sources.get(src_name)
     if mask is None:
         return _node('поле', field, value=0.0,
                      details={'причина': 'нет источника %r → 0' % src_name})
     col_cfg = mask['колонки'].get(col_name)
     col_idx = col_cfg.get('колонка') if isinstance(col_cfg, dict) else col_cfg
 
-    entries = _indicator_traces(run, rep, district, field_hint=field)
+    period = 'yearly' if annual else 'current'
+    entries = [e for e in _indicator_traces(run, rep, district, field_hint=field)
+               if e['period'] == period]
     tl = run['trace']
     children = []
     for e in entries:
-        raw = tl.original_name(os.path.basename(e['file']))
+        raw = e['raw_name']
         f = _file_node(e, rep, tl)
         f['children'] = [_mask_col_branch(e, mask, col_name, col_idx,
                                           src_name, raw_name=raw)]
@@ -156,7 +153,7 @@ def _mask_col_branch(e, mask, col_name, col_idx, mask_name, raw_name=None):
     m_node = _node('источник', mask_name,
                   details={'чтение': _mask_how(mask)},
                   edit=_edit_info(mask_name, col_name, sheet,
-                                  e.get('row_idx'), col_idx, raw_name))
+                                  e.get('row_idx'), col_idx, raw_name, origin=e))
     s_node = _sheet_node(sheet)
     loc = mask.get('строка')
     if loc and loc.get('тип') == 'по_полям':
@@ -201,7 +198,7 @@ def _mask_col_branch(e, mask, col_name, col_idx, mask_name, raw_name=None):
 
 
 def _edit_info(mask_name, col_name, sheet, row_idx, col_idx, raw_name=None,
-                cells=None):
+                cells=None, origin=None):
     """edit-информация узла: источник + точное место в исходнике.
 
     cell — контекст (лист/файл; для одиночной ячейки ещё row/col);
@@ -212,6 +209,9 @@ def _edit_info(mask_name, col_name, sheet, row_idx, col_idx, raw_name=None,
     if col_name:
         e['field'] = col_name
     cell = {'sheet': sheet}
+    if origin:
+        e.update(period=origin['period'], edition=origin['edition'])
+        cell['period'] = origin['period']
     if raw_name:
         cell['file'] = raw_name
     if row_idx is not None and col_idx is not None:
@@ -264,9 +264,14 @@ def _agg_tree(run, rep, ref, district):
         names = [n for n in e['named']]
         s = sum(e['named'].get(n, {}).get(col_idx, 0.0) for n in names)
         total += s
-        files.append(_node('файл', run['trace'].original_name(
-            os.path.basename(e['file'])),
-            details={'строк по списку': len(names)}))
+        f = _file_node(e, rep, run['trace'])
+        col = e['columns'][col_idx]['колонка']
+        cells = [{'row': e['indices'][n], 'col': col} for n in names]
+        f['children'] = [_node('источник', src_name, value=s,
+            details={'строк по списку': len(names)},
+            edit=_edit_info(src_name, col_idx, e['sheet'], None, None,
+                            e['raw_name'], cells=cells, origin=e))]
+        files.append(f)
     return _node('поле', 'сумма по списку строк', value=total,
                  details={'источник': src_name, 'колонка': col_idx},
                  children=files)
@@ -337,8 +342,8 @@ def _row_origin_node(profile, rep, run, row, поле):
                 others = [r for r in run['rows']
                           if r.get('район') in spec.get('из', [])]
             for r in others:
-                contrib.append(_node('район', r.get('район'),
-                                     value=r.get(поле)))
+                contrib.append(_node('район', r.get('район'), value=r.get(поле),
+                                     children=[_row_origin_node(profile, rep, run, r, поле)]))
             return _node('вычислено', 'строка «%s»' % district,
                          value=row.get(поле),
                          details={'тип': kind,
@@ -376,6 +381,8 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
     if measure == '%':
         f = _node('формула', 'м2 / м1 * 100',
                   details={'вычисление': 'в Excel-формуле листа «Отчёт»'})
+        f['children'] = [lineage_pivot(profile, report_key, run, district, loc, m)
+                         for m in ('м1', 'м2')]
         cell_node['children'] = [f]
         return cell_node
 
@@ -392,7 +399,7 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
         tl = run['trace']
         children = []
         for e in entries:
-            raw = tl.original_name(os.path.basename(e['file']))
+            raw = e['raw_name']
             f = _file_node(e, rep, tl)
             f['children'] = [_mask_col_branch(e, mask, col_name,
                                               col_cfg.get('колонка'),
@@ -407,15 +414,16 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
     mask_name = чтение['маска_кодов']
     m_def = чтение['меры'][measure]
     col_name = m_def['колонка']
-    mask = profile['исходники'][mask_name]
+    annual = m_def['папка'] == 'годовая'
+    period = 'yearly' if annual else 'current'
+    sources = run['annual_sources'] if annual else profile['исходники']
+    mask = sources[mask_name]
     col_cfg = mask['колонки'].get(col_name)
     col_idx = col_cfg.get('колонка') if isinstance(col_cfg, dict) else col_cfg
     mkb = run.get('mkb', {})
-    dedup = set(rep.get('дедуп_кодов', []))
-    prefixes = чтение.get('исключить_префиксы', [])
     ex_num = чтение.get('исключить_номер_строки')
 
-    entries = [e for e in _code_traces(run, rep, district)]
+    entries = [e for e in _code_traces(run, rep, district) if e['period'] == period]
     files = []
     total = 0.0
     used_codes = sorted({c for c in mkb if mkb[c] == loc})
@@ -423,15 +431,6 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
     for e in entries:
         # фильтрация как в collect_pivot (для показа); пары строка+№ в листе
         pairs = list(zip(e['rows'], e.get('row_idxs') or []))
-        if dedup:
-            seen1, flt = set(), []
-            for r, ri in pairs:
-                if r['код'] in dedup:
-                    if r['код'] in seen1:
-                        continue
-                    seen1.add(r['код'])
-                flt.append((r, ri))
-            pairs = flt
         if ex_num:
             pairs = [p for p in pairs if p[0].get('номер') != ex_num]
         contrib = []
@@ -449,13 +448,13 @@ def lineage_pivot(profile, report_key, run, district, loc, measure):
                 cells.append({'row': ri, 'col': col_idx})
         total += s
         if contrib:
-            raw = tl.original_name(os.path.basename(e['file']))
+            raw = e['raw_name']
             fnode = _file_node(e, rep, tl)
             sheet = _sheet_node(mask.get('лист'))
             sheet['children'] = contrib
             m_node = _mask_node_simple(mask_name,
                 edit=_edit_info(mask_name, col_name, mask.get('лист'),
-                                 None, None, raw_name=raw, cells=cells))
+                                 None, None, raw_name=raw, cells=cells, origin=e))
             m_node['details'] = {'режим': mask.get('режим'),
                                  'колонка меры': '%s → колонка %d'
                                  % (col_name, col_idx)}
@@ -598,7 +597,7 @@ def lineage_zab(profile, report_key, run, row_i, loc, sub, month, year):
         tl = run['trace']
         children = []
         for e in entries:
-            raw = tl.original_name(os.path.basename(e['file']))
+            raw = e['raw_name']
             f = _file_node(e, rep, tl)
             f['children'] = [_mask_col_branch(e, mask, col_name,
                                               col_cfg.get('колонка')
@@ -636,13 +635,13 @@ def lineage_zab(profile, report_key, run, row_i, loc, sub, month, year):
                     cells.append({'row': ri, 'col': col_idx})
         total += s
         if contrib:
-            raw = tl.original_name(os.path.basename(e['file']))
+            raw = e['raw_name']
             fnode = _file_node(e, rep, tl)
             sheet = _sheet_node(mask.get('лист'))
             sheet['children'] = contrib
             m = _mask_node_simple(mask_name,
                 edit=_edit_info(mask_name, col_name, mask.get('лист'),
-                                 None, None, raw_name=raw, cells=cells))
+                                 None, None, raw_name=raw, cells=cells, origin=e))
             m['details'] = {'коды локализации': ', '.join(codes)[:200]}
             m['children'] = [sheet]
             fnode['children'] = [m]

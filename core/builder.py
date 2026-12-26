@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """Сбор данных по профилю: файлы -> районы -> показатели.
 
-Заменяет собой И генератор, И эталон verify: обе стороны читают одни и
-те же маски и считают одни и те же формулы из профиля. Поэтому при
-смене редакции эталон перестраивается автоматически.
+Выходная схема общая. Годовой профиль задаёт только маски чтения.
+Помимо сверки с коллекторами есть независимые контрольные суммы в controls.
 
 Три коллектора:
   collect_table_rows  — построчные отчёты (ДД, Горпол, Область, Визуальная)
@@ -15,7 +14,6 @@ import os
 
 import pandas as pd
 
-from .numbers import parse_number
 from .source_reader import SourceFile, SourceError
 from .formulas import evaluate_formula, formula_variables, FormulaError
 
@@ -42,8 +40,9 @@ def load_mkb(base_dir, filename):
         loc = row['Локализация']
         if pd.notna(code) and pd.notna(loc):
             key = str(code).strip()
-            if key not in mkb:
-                mkb[key] = str(loc).strip()
+            if key in mkb and mkb[key] != str(loc).strip():
+                raise FormMismatch(f'Неоднозначная локализация МКБ для {key}')
+            mkb[key] = str(loc).strip()
     return mkb
 
 
@@ -86,63 +85,56 @@ def apply_formulas(rows, расчёты):
     return rows
 
 
-def _read_file_fields(sf, profile, fields, overrides=None, log=None):
-    """Прочитать поля одного файла по маскам. Возвращает (dict|None, err).
-
-    overrides: {имя_источника: политика} — переопределение поведения при
-    отсутствии строки/листа для конкретного отчёта (ноль/пропустить_файл).
-    """
-    overrides = overrides or {}
+def _read_file_fields(sf, profile, fields):
     sources = profile['исходники']
-    raw = {}
+    raw, groups = {}, {}
     for field_name, ref in fields.items():
         if isinstance(ref, str):
-            # простая ссылка "источник.колонка"
             src_name, _, col_name = ref.partition('.')
             src = sources[src_name]
-            col_cfg = src['колонки'][col_name]
-            policy = overrides.get(src_name, src.get('при_отсутствии', 'пропустить_файл'))
-            try:
-                raw[field_name] = sf.read_indicator(
-                    src, {'колонка': col_cfg}, f'{field_name}')
-            except SourceError as e:
-                if policy == 'ноль':
-                    raw[field_name] = 0.0
-                else:
-                    return None, str(e)
+            raw[field_name] = sf.read_indicator(src, src['колонки'][col_name], field_name)
         elif isinstance(ref, dict) and ref.get('агрегат') == 'сумма':
-            # сумма по списку строк (например, визуальные локализации)
-            src = sources[ref['из']]
-            col_idx = ref['колонка']
-            try:
-                named = sf.read_named_rows(src)
-            except SourceError as e:
-                return None, str(e)
-            raw[field_name] = float(sum(named[n][col_idx]
-                                        for n in src.get('названия', [])
-                                        if n in named))
+            name = ref['из']
+            if name not in groups:
+                groups[name] = sf.read_named_rows(sources[name])
+            raw[field_name] = sum(r[ref['колонка']] for r in groups[name].values())
         else:
             raise FormMismatch(f'поле "{field_name}": непонятная ссылка {ref!r}')
-    return raw, None
+    return raw
 
 
 def _list_source_files(folder):
     if not folder or not os.path.isdir(folder):
         return []
-    return [f for f in os.listdir(folder)
-            if f.lower().endswith(('.xlsx', '.xls')) and not f.startswith('~$')]
+    files = sorted(f for f in os.listdir(folder)
+                   if f.lower().endswith(('.xlsx', '.xls')) and not f.startswith('~$'))
+    stems = [os.path.splitext(f)[0].casefold() for f in files]
+    if len(set(stems)) != len(stems):
+        raise FormMismatch(f'{folder}: повторное имя МО')
+    return files
 
 
-# ==================== таблицы (ДД, Горпол, Область, Визуальная) ====================
+def _paired(current, yearly):
+    missing = current - yearly
+    extra = yearly - current
+    if missing or extra:
+        details = []
+        if missing:
+            details.append('нет годовых для ' + ', '.join(sorted(missing)))
+        if extra:
+            details.append('нет текущих для ' + ', '.join(sorted(extra)))
+        raise FormMismatch('Не совпадают МО двух периодов: ' + '. '.join(details))
+
+
+def _input_error(period, profile, fname, error):
+    return FormMismatch(f'{period} папка, редакция «{profile["редакция"]}», '
+                        f'{fname}: {error}')
+
 
 def collect_table_rows(profile, report_key, current_folder, yearly_folder=None,
-                       log=print, quiet=False):
-    """Собрать строки табличного отчёта по профилю.
-
-    Возвращает (rows, skipped). rows: список dict {"район": имя, ...поля,
-    ...расчёты} в порядке районов редакции.
-    Поднимает FormMismatch, если ни один файл не прочитан.
-    """
+                       log=print, quiet=False, *, yearly_profile=None,
+                       source_factory=SourceFile):
+    """Пары файлов связываются по идентификатору МО до вычисления сумм."""
     rep = profile['отчёты'][report_key]
     order = rep['районы']['порядок']
     mapping = rep['районы'].get('соответствие_файлов', {})
@@ -150,34 +142,38 @@ def collect_table_rows(profile, report_key, current_folder, yearly_folder=None,
     yearly_fields = rep.get('годовые_поля', {})
     dup_policy = rep.get('дубликаты', 'отдельные_строки')
     computed = rep.get('вычисляемые_строки', [])
+    targets = {item['имя'] for item in computed}
     zero_rows = rep.get('нулевые_строки', False)
     расчёты = rep.get('расчёты', {})
 
-    def collect(folder, only_fields):
-        rows, skipped = [], []
+    def collect(folder, only_fields, edition, period):
+        rows, skipped = {}, []
         for fname in _list_source_files(folder):
             district = district_of_file(fname, mapping)
-            if district not in order:
-                skipped.append((fname, f'"{district}" не входит в порядок районов'))
+            if district not in order or district in targets:
+                skipped.append((fname, f'«{district}» не входит в исходные строки {report_key}'))
                 continue
-            raw, err = _read_file_fields(SourceFile(os.path.join(folder, fname)),
-                                          profile, only_fields,
-                                         overrides=rep.get('политика_отсутствия'))
-            if raw is None:
-                skipped.append((fname, f'не читается по маскам редакции: {err}'))
-                continue
+            try:
+                sf = source_factory(os.path.join(folder, fname))
+                raw = _read_file_fields(sf, edition, only_fields)
+            except SourceError as exc:
+                raise _input_error(period, edition, fname, exc) from exc
             raw['район'] = district
-            rows.append(raw)
+            rows[os.path.splitext(fname)[0]] = raw
             if not quiet:
-                log(f'  {fname} -> {district}')
+                log(f'  {period}, {edition["редакция"]}: {fname} -> {district}')
         return rows, skipped
 
     # ---- текущие файлы ----
-    rows, skipped = collect(current_folder, fields)
-    if not rows:
-        raise FormMismatch(
-            'Не удалось собрать данные ни из одного файла — форма не '
-            'соответствует редакции?')
+    current, skipped = collect(current_folder, fields, profile, 'текущая')
+    if not current:
+        raise FormMismatch(f'Нет подходящих текущих МО для отчёта «{report_key}»')
+    if yearly_fields:
+        annual, _ = collect(yearly_folder, yearly_fields, yearly_profile or profile, 'годовая')
+        _paired(current.keys(), annual.keys())
+        for key, row in current.items():
+            row.update(annual[key])
+    rows = list(current.values())
 
     # ---- дубликаты районов ----
     if dup_policy == 'суммировать':
@@ -204,24 +200,6 @@ def collect_table_rows(profile, report_key, current_folder, yearly_folder=None,
                 seen.add(d)
                 out.append(r)
         rows = out
-
-    # ---- годовые поля ----
-    if yearly_fields:
-        yrows, _ = collect(yearly_folder or current_folder, yearly_fields)
-        ymap = {}
-        for r in yrows:
-            d = r['район']
-            if d in ymap:
-                for k, v in r.items():
-                    if k != 'район':
-                        ymap[d][k] = ymap[d].get(k, 0.0) + v
-            else:
-                ymap[d] = dict(r)
-        present = {r['район'] for r in rows}
-        for r in rows:
-            for f in yearly_fields:
-                r[f] = ymap.get(r['район'], {}).get(f, 0.0)
-        # районы из годовых, которых нет в текущих, не добавляются (как в старой программе)
 
     # ---- вычисляемые строки (замена данных) ----
     all_field_names = list(fields) + list(yearly_fields)
@@ -271,7 +249,8 @@ def collect_table_rows(profile, report_key, current_folder, yearly_folder=None,
 # ==================== сводные (ОЛ, Онкозапущенность) ====================
 
 def collect_pivot(profile, report_key, current_folder, yearly_folder, mkb,
-                  log=print, quiet=False):
+                  log=print, quiet=False, *, yearly_profile=None,
+                  source_factory=SourceFile):
     """Собрать матрицу район x локализация.
 
     Возвращает dict:
@@ -284,11 +263,6 @@ def collect_pivot(profile, report_key, current_folder, yearly_folder, mkb,
     mapping = rep['районы'].get('соответствие_файлов', {})
     locations = rep['локализации']
     read_cfg = rep['чтение']          # маска кодов + меры + папки
-    dedup_codes = set(rep.get('дедуп_кодов', []))
-    src = profile['исходники'][read_cfg['маска_кодов']]
-    exclude_prefixes = read_cfg.get('исключить_префиксы', [])
-    exclude_row_num = read_cfg.get('исключить_номер_строки')
-
     # какая мера из какой папки: {'м1': {'папка': 'годовая', 'колонка': 'выявлено'}, ...}
     measure_defs = read_cfg['меры']
     by_folder = {'текущая': current_folder, 'годовая': yearly_folder}
@@ -296,67 +270,46 @@ def collect_pivot(profile, report_key, current_folder, yearly_folder, mkb,
     # acc[район][локализация][имя_меры] = сумма
     acc = {}
     zno_special = {}
-    skipped = []
-
-    for folder_key in ('текущая', 'годовая'):
-        folder = by_folder.get(folder_key)
-        if not folder or not os.path.isdir(folder):
+    used = {'текущая': set(), 'годовая': set()}
+    for period, folder in by_folder.items():
+        measures = {k: m for k, m in measure_defs.items() if m['папка'] == period}
+        if not measures:
             continue
-        folder_measures = {k: m for k, m in measure_defs.items()
-                           if m['папка'] == folder_key}
-        if not folder_measures:
-            continue
+        edition = (yearly_profile or profile) if period == 'годовая' else profile
+        src = edition['исходники'][read_cfg['маска_кодов']]
+        # Читаем только нужную меру периода (E годовой и G текущей для ОЛ).
+        needed = {'код', 'номер'} | {m['колонка'] for m in measures.values()}
+        src = dict(src, колонки={k: v for k, v in src['колонки'].items() if k in needed})
         for fname in _list_source_files(folder):
             district = district_of_file(fname, mapping)
             if district not in order:
-                skipped.append((fname, f'"{district}" не входит в порядок районов'))
                 continue
-            sf = SourceFile(os.path.join(folder, fname))
-            # спец-колонка итогов (Онко «ЗНО всего»): последний файл побеждает
+            used[period].add(os.path.splitext(fname)[0])
+            sf = source_factory(os.path.join(folder, fname))
             spec = rep.get('спец_колонка')
-            if spec and spec.get('папка', 'текущая') == folder_key:
-                s = profile['исходники'][spec['маска']]
-                try:
-                    vals = {}
-                    for col_name, col_cfg in s['колонки'].items():
-                        vals[col_name] = sf.read_indicator(s, {'колонка': col_cfg}, col_name)
-                    zno_special[district] = vals
-                except SourceError as e:
-                    skipped.append((fname, f'не читается по маскам редакции: {e}'))
-                    continue
             try:
+                if spec and spec.get('папка', 'текущая') == period:
+                    mask = edition['исходники'][spec['маска']]
+                    zno_special[district] = {
+                        k: sf.read_indicator(mask, v, k) for k, v in mask['колонки'].items()}
                 code_rows = sf.read_code_rows(src)
-            except SourceError as e:
-                skipped.append((fname, f'не читается по маскам редакции: {e}'))
-                continue
+            except SourceError as exc:
+                raise _input_error(period, edition, fname, exc) from exc
 
-            # фильтрация строк (как в старой программе)
-            if dedup_codes:
-                first_seen = set()
-                filtered = []
-                for row in code_rows:
-                    code = row['код']
-                    if code in dedup_codes:
-                        if code in first_seen:
-                            continue          # повторный C00-96 — выбрасываем
-                        first_seen.add(code)
-                    filtered.append(row)
-                code_rows = filtered
-            if exclude_prefixes:
-                code_rows = _filter_by_prefixes(sf, src, code_rows, exclude_prefixes)
-            if exclude_row_num:
-                code_rows = [r for r in code_rows if r.get('номер') != exclude_row_num]
-
-            # накопление мер
             for row in code_rows:
-                loc = mkb.get(row['код'])
-                if loc is None:
+                if row['номер'] == read_cfg.get('исключить_номер_строки'):
                     continue
+                loc = mkb.get(row['код'])
+                if loc not in locations:
+                    raise FormMismatch(f'{fname}: нет локализации МКБ для {row["код"]}')
                 cell = acc.setdefault(district, {}).setdefault(loc, {})
-                for m_key, m in folder_measures.items():
-                    cell[m_key] = cell.get(m_key, 0.0) + row.get(m['колонка'], 0.0)
+                for key, m in measures.items():
+                    cell[key] = cell.get(key, 0.0) + row[m['колонка']]
             if not quiet:
-                log(f'  {fname} -> {district}: {len(code_rows)} строк кодов')
+                log(f'  {period}, {edition["редакция"]}: {fname} -> {district}')
+
+    if any(m['папка'] == 'годовая' for m in measure_defs.values()):
+        _paired(used['текущая'], used['годовая'])
 
     # ---- формирование матрицы ----
     if not acc and not zno_special:
@@ -405,44 +358,13 @@ def collect_pivot(profile, report_key, current_folder, yearly_folder, mkb,
     return {'районы': list(order), 'локализации': locs_final, 'значения': values}
 
 
-def _filter_by_prefixes(sf, src, code_rows, prefixes):
-    """Исключить строки, у которых колонка названий начинается с префиксов.
-
-    Названия берутся из колонки 0 листа (как в старой программе).
-    """
-    name_col = 0
-    df = sf.sheet(src['лист'])
-    # соответствие код -> список названий: перебираем лист один раз
-    cc = src['колонки']['код']
-    code_col = cc.get('колонка') if isinstance(cc, dict) else cc
-    allowed = {}
-    for i in range(len(df)):
-        code = df.iat[i, code_col] if code_col < df.shape[1] else None
-        if code is None:
-            continue
-        code = str(code).strip()
-        if not code or code.lower() == 'nan':
-            continue
-        name = df.iat[i, name_col] if name_col < df.shape[1] else ''
-        name = '' if name is None else str(name).strip()
-        allowed.setdefault(code, []).append(name)
-    out = []
-    for row in code_rows:
-        names = allowed.get(row['код'], [''])
-        if any(n.startswith(p) for n in names for p in prefixes):
-            continue
-        out.append(row)
-    return out
-
-
-# ==================== заболеваемость ====================
-
-def collect_zab(profile, report_key, current_folder, log=print, quiet=False):
+def collect_zab(profile, report_key, current_folder, log=print, quiet=False, *,
+                source_factory=SourceFile):
     """Собрать факт/IV по МО и локализациям (Заболеваемость).
 
     Возвращает (form_data, skipped):
       form_data: {template_name: {локализация: {'факт': x, 'IV': y}}}
-    Дубликаты МО: последний файл побеждает (как в старой программе).
+    Повторная привязка к одной строке МО считается ошибкой.
     """
     rep = profile['отчёты'][report_key]
     file_map = rep['соответствие_файлов']
@@ -461,7 +383,7 @@ def collect_zab(profile, report_key, current_folder, log=print, quiet=False):
             skipped.append((fname, 'файл области пропущен — строка области '
                                     'будет вычислена как сумма МО'))
             continue
-        sf = SourceFile(os.path.join(current_folder, fname))
+        sf = source_factory(os.path.join(current_folder, fname))
         try:
             data = {}
             # ЗНО всего — по строке итогов
@@ -481,17 +403,13 @@ def collect_zab(profile, report_key, current_folder, log=print, quiet=False):
                 fact = iv = 0.0
                 for row in code_rows:
                     if row['код'] in spec['коды']:
-                        fact += row.get(fkey, 0.0)
-                        iv += row.get(ikey, 0.0)
+                        fact += row[fkey]
+                        iv += row[ikey]
                 data[loc_name] = {'факт': fact, 'IV': iv}
-        except SourceError as e:
-            skipped.append((fname, f'не читается по маскам редакции: {e}'))
-            continue
-        has_data = any(v['факт'] > 0 or v['IV'] > 0
-                       for v in data.values())
-        if not has_data:
-            skipped.append((fname, 'все данные нулевые (пропущен)'))
-            continue
+        except SourceError as exc:
+            raise _input_error('текущая', profile, fname, exc) from exc
+        if template in form_data:
+            raise FormMismatch(f'{fname}: дубликат МО «{template}»')
         form_data[template] = data
         if not quiet:
             log(f'  {fname} -> {template}')

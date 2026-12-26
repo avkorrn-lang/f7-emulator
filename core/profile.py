@@ -3,7 +3,7 @@
 
 A profile is a complete passport of an F7 form edition:
   sources (маски)  -- where the data lives in the source form
-  reports (отчёты) -- the 7 reports: districts, fields, look
+  reports (отчёты) -- the 8 reports: districts, fields, look
   checks (проверки) -- data invariants (fire before generation)
 
 Inheritance: an edition with "наследует" takes its parent as the base and
@@ -96,19 +96,28 @@ def deep_merge(base, override):
     return copy.deepcopy(override)
 
 
-def load_profile(profiles_dir, name):
+def load_profile(profiles_dir, name, *, _seen=()):
     """Load an edition by name ("наследует" resolves recursively)."""
+    if not isinstance(name, str) or not name or os.path.basename(name) != name:
+        raise ProfileError(f'Недопустимое имя редакции {name!r}')
+    if name in _seen:
+        raise ProfileError('Цикл наследования: ' + ' → '.join((*_seen, name)))
     path = os.path.join(profiles_dir, name + '.json')
     if not os.path.isfile(path):
         available = [f[:-5] for f in os.listdir(profiles_dir)
                      if f.endswith('.json')]
         raise ProfileError('Редакция "%s" не найдена. Доступны: %s'
                            % (name, ', '.join(available)))
-    with open(path, 'r', encoding='utf-8') as fh:
-        data = json.load(fh)
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ProfileError(f'Ошибка чтения профиля {name}: {exc}') from exc
+    if not isinstance(data, dict):
+        raise ProfileError(f'Профиль {name} должен быть объектом JSON')
     parent = data.get(K['inherits'])
     if parent:
-        parent_data = load_profile(profiles_dir, parent)
+        parent_data = load_profile(profiles_dir, parent, _seen=(*_seen, name))
         data = deep_merge(parent_data, data)
         data[K['inherits']] = None      # inheritance already resolved
         data['_база'] = parent
@@ -129,6 +138,6 @@ def list_editions(profiles_dir):
                 data = json.load(fh)
             out.append((f[:-5], data.get('описание', ''),
                         data.get(K['inherits']) or '-'))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, AttributeError):
             out.append((f[:-5], 'ФАЙЛ ПОВРЕЖДЁН (не читается)', '-'))
     return out

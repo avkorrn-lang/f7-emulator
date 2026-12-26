@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Verification of reports against the reference computed FROM THE SAME PROFILE.
-
-The reference is not written by separate code -- it is built by the same
-collectors using the same masks and formulas. Change the edition and the
-reference rebuilds itself automatically.
+"""Independent source-cell controls followed by full profile-based verification.
 
 Per report type:
   table  -- title, header, rows, values (tol 0.001), formulas verbatim
@@ -380,15 +376,27 @@ def verify_zab_report(profile, report_key, report_path, ref_form_data,
 # ============ dispatcher ============
 
 def verify_report(profile, report_key, report_path, month, year, base_dir,
-                  current_folder, yearly_folder, log=print):
-    """Verify one report against the reference computed from the profile."""
+                  current_folder, yearly_folder, log=print, *, yearly_profile=None):
+    """Сверяем отдельно исходные ячейки, затем все поля, формулы и оформление."""
+    from .controls import verify_cells
+    try:
+        issues = verify_cells(profile, report_key, report_path, current_folder,
+                              yearly_folder, yearly_profile)
+    except Exception as exc:
+        return [f'Независимая проверка исходных ячеек не выполнена: {exc}']
+    return issues + _verify_render(profile, report_key, report_path, month, year, base_dir,
+                                   current_folder, yearly_folder, log, yearly_profile)
+
+
+def _verify_render(profile, report_key, report_path, month, year, base_dir,
+                   current_folder, yearly_folder, log, yearly_profile):
     rep = profile['отчёты'][report_key]
     rtype = rep.get('тип', 'таблица')
     try:
         if rtype == 'таблица':
             ref_rows, _sk = collect_table_rows(
                 profile, report_key, current_folder, yearly_folder,
-                log=lambda *a: None, quiet=True)
+                log=lambda *a: None, quiet=True, yearly_profile=yearly_profile)
             return verify_table_report(profile, report_key, report_path,
                                        ref_rows, month, year, log=log)
         if rtype == 'свод':
@@ -396,7 +404,7 @@ def verify_report(profile, report_key, report_path, month, year, base_dir,
                 'мкб', 'СправочникМКБ.xlsx'))
             ref = collect_pivot(profile, report_key, current_folder,
                                 yearly_folder, mkb, log=lambda *a: None,
-                                quiet=True)
+                                quiet=True, yearly_profile=yearly_profile)
             return verify_pivot_report(profile, report_key, report_path, ref,
                                        month, year, log=log)
         if rtype == 'шаблон':

@@ -7,12 +7,19 @@ Any failure aborts with a clear diagnosis:
   data invariants fail -> report is NOT generated (strict mode)
   report differs from the reference -> ОШИБКИ_ПРОВЕРКИ.txt next to reports
 
-Success means: report generated AND verified against the reference built
-from the same edition.
+Success requires both a match to independent input cells and verification
+against the calculated report reference.
 """
 
 import datetime
 import os
+
+from .controls import control_rows, run_session
+
+
+def _edition_label(profile, yearly_profile):
+    return 'текущие %s / годовые %s' % (profile['редакция'],
+                                        (yearly_profile or profile)['редакция'])
 
 
 class PipelineResult:
@@ -39,7 +46,7 @@ def report_needs_yearly(profile, report_key):
 
 
 def build_one_report(profile, report_key, base_dir, current_folder,
-                    yearly_folder, month, year, output_dir, log=print):
+                    yearly_folder, month, year, output_dir, log=print, *, yearly_profile=None):
     """Generate a single report. Returns PipelineResult (no verification)."""
     from .builder import collect_table_rows, collect_pivot, collect_zab, \
         load_mkb, FormMismatch
@@ -53,14 +60,15 @@ def build_one_report(profile, report_key, base_dir, current_folder,
     try:
         if rtype == 'таблица':
             rows, _skipped = collect_table_rows(
-                profile, report_key, current_folder, yearly_folder, log=log)
+                profile, report_key, current_folder, yearly_folder, log=log,
+                yearly_profile=yearly_profile)
             res.report_path = build_table_report(
                 rep, rows, month, year, output_dir, log=log)
         elif rtype == 'свод':
             mkb = load_mkb(base_dir, profile.get('справочники', {}).get(
                 'мкб', 'СправочникМКБ.xlsx'))
             data = collect_pivot(profile, report_key, current_folder,
-                                 yearly_folder, mkb, log=log)
+                                 yearly_folder, mkb, log=log, yearly_profile=yearly_profile)
             res.report_path = build_pivot_report(
                 rep, data, month, year, output_dir, log=log)
         elif rtype == 'шаблон':
@@ -71,8 +79,7 @@ def build_one_report(profile, report_key, base_dir, current_folder,
         else:
             res.error = 'неизвестный тип отчёта: %r' % rtype
     except FormMismatch as e:
-        res.error = ('форма не соответствует редакции "%s": %s'
-                     % (profile.get('редакция'), e))
+        res.error = str(e)
     except Exception as e:
         res.error = '%s: %s' % (type(e).__name__, e)
     return res
@@ -89,20 +96,33 @@ def _check_label(check):
     return str(kind or '?')
 
 
-def run_sanity_checks(profile, base_dir, current_folder, yearly_folder, log=print):
+def run_sanity_checks(profile, base_dir, current_folder, yearly_folder, log=print, *,
+                      yearly_profile=None, report_keys=None, year=None):
     """Data invariants from the profile (fire BEFORE generation)."""
     from .builder import collect_table_rows, FormMismatch
 
+    keys = list(profile['отчёты']) if report_keys is None else list(report_keys)
+    if not keys:
+        return ['Нет выбранных отчётов']
+    try:
+        for _ in control_rows(profile, keys, current_folder, yearly_folder, yearly_profile,
+                              year=year, log=log):
+            pass
+    except Exception as exc:
+        log(f'  [ОШИБКА] {exc}')
+        return [str(exc)]
     issues = []
     for check in profile.get('проверки', []):
         rk = check.get('отчёт')
         if not rk or rk not in profile.get('отчёты', {}):
             issues.append('проверка ссылается на неизвестный отчёт %r' % rk)
             continue
+        if rk not in keys:
+            continue
         try:
             rows, _sk = collect_table_rows(
                 profile, rk, current_folder, yearly_folder,
-                log=lambda *a: None, quiet=True)
+                log=lambda *a: None, quiet=True, yearly_profile=yearly_profile)
         except FormMismatch as e:
             issues.append('не удалось собрать данные для проверок '
                           '(%s, %s): %s' % (rk, _check_label(check), e))
@@ -132,8 +152,9 @@ def _write_errors_file(output_dir, edition, month, year, all_issues):
         return None
 
 
+@run_session()
 def verify_existing(profile, report_keys, base_dir, current_folder,
-                    yearly_folder, month, year, output_dir, log=print):
+                    yearly_folder, month, year, output_dir, log=print, *, yearly_profile=None):
     """Проверить УЖЕ СГЕНЕРИРОВАННЫЕ файлы отчётов против эталона профиля.
 
     Отчёты не пересоздаются — только сверка (как отдельная проверка
@@ -143,9 +164,15 @@ def verify_existing(profile, report_keys, base_dir, current_folder,
     from .reporter_table import _subst
     from .verification import verify_report
 
-    edition = profile.get('редакция', '?')
+    edition = _edition_label(profile, yearly_profile)
     results = {}
-    all_issues = []
+    all_issues = run_sanity_checks(profile, base_dir, current_folder, yearly_folder, log,
+                                   yearly_profile=yearly_profile, report_keys=report_keys,
+                                   year=year)
+    if all_issues:
+        errors_file = _write_errors_file(output_dir, edition, month, year, all_issues)
+        return {'results': {rk: all_issues for rk in report_keys},
+                'verdict': 'НЕ ПРОЙДЕНА', 'errors_file': errors_file}
     for rk in report_keys:
         rep = profile['отчёты'][rk]
         fname = _subst(rep['файл'], month, year)
@@ -157,7 +184,8 @@ def verify_existing(profile, report_keys, base_dir, current_folder,
             try:
                 issues = verify_report(profile, rk, path, month, year,
                                        base_dir, current_folder,
-                                       yearly_folder, log=lambda *a: None)
+                                       yearly_folder, log=lambda *a: None,
+                                       yearly_profile=yearly_profile)
             except Exception as e:
                 issues = ['Не удалось построить эталон для сверки: %s' % e]
         results[rk] = issues or []
@@ -175,9 +203,10 @@ def verify_existing(profile, report_keys, base_dir, current_folder,
     return {'results': results, 'verdict': verdict, 'errors_file': errors_file}
 
 
+@run_session()
 def run_pipeline(profile, report_keys, base_dir, current_folder, yearly_folder,
                  month, year, output_dir, strict=True, log=print,
-                 verify=True):
+                 verify=True, *, yearly_profile=None):
     """Generate the selected reports and verify them.
 
     Returns a dict:
@@ -188,12 +217,16 @@ def run_pipeline(profile, report_keys, base_dir, current_folder, yearly_folder,
     """
     from .verification import verify_report
 
-    edition = profile.get('редакция', '?')
+    edition = _edition_label(profile, yearly_profile)
     log('[%s] Сбор данных и проверка инвариантов...' % edition)
+    if any(p and p.get('формат') == 'ФСН' for p in (profile, yearly_profile)):
+        log('ФСН-7: подписи C19 и C20-C21 отличаются от классической формы. '
+            'Группировка сохранена по коду МКБ и номеру строки.')
     sanity_issues = []
     try:
         sanity_issues = run_sanity_checks(profile, base_dir, current_folder,
-                                          yearly_folder, log=log)
+                                          yearly_folder, log=log, year=year,
+                                          yearly_profile=yearly_profile, report_keys=report_keys)
     except Exception as e:
         sanity_issues.append('проверки не выполнились: %s' % e)
 
@@ -209,7 +242,8 @@ def run_pipeline(profile, report_keys, base_dir, current_folder, yearly_folder,
             log('[%s] Генерация отчёта "%s"...' % (edition, rk))
             res = build_one_report(profile, rk, base_dir, current_folder,
                                    yearly_folder, month, year, output_dir,
-                                   log=log)
+                                   log=log, yearly_profile=yearly_profile)
+            results[rk] = res
             if res.error:
                 log('  [ОШИБКА] %s' % res.error)
                 if strict:
@@ -219,13 +253,12 @@ def run_pipeline(profile, report_keys, base_dir, current_folder, yearly_folder,
                 log('[%s] Автопроверка "%s" против эталона...' % (edition, rk))
                 issues = verify_report(profile, rk, res.report_path, month,
                                        year, base_dir, current_folder,
-                                       yearly_folder, log=log)
+                                       yearly_folder, log=log, yearly_profile=yearly_profile)
                 res.issues = issues if issues else []
                 if issues:
                     log('  [НЕ ПРОЙДЕНА] расхождений: %d' % len(issues))
                 else:
                     log('  [ПРОЙДЕНА] отчёт совпадает с эталоном')
-            results[rk] = res
 
     all_issues = list(sanity_issues)
     for rk, res in results.items():
@@ -234,7 +267,7 @@ def run_pipeline(profile, report_keys, base_dir, current_folder, yearly_folder,
         all_issues.extend('"%s": %s' % (rk, i) for i in res.issues)
 
     verdict = 'ПРЕРВАНО' if (aborted and not results) else \
-        ('НЕ ПРОЙДЕНА' if all_issues else 'ПРОЙДЕНА')
+        ('НЕ ПРОЙДЕНА' if all_issues else ('ПРОЙДЕНА' if verify else 'БЕЗ ПРОВЕРКИ'))
 
     errors_file = None
     if all_issues:

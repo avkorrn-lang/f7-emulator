@@ -46,14 +46,28 @@ def validate_profile(p):
         if not isinstance(cols, dict) or not cols:
             v.err('%s: нет "колонки"' % where)
             continue
-        if mode == 'все_строки' and 'код' not in cols:
-            v.err('%s: режим "все_строки" требует колонку "код"' % where)
+        if mode == 'все_строки':
+            if not {'код', 'номер'} <= cols.keys():
+                v.err(f'{where}: нужны графы кода и номера строки')
+            keys = src.get('ключи_строк')
+            if not isinstance(keys, dict) or not keys or not all(
+                    isinstance(k, str) and k and isinstance(c, str) and c
+                    for k, c in keys.items()):
+                v.err(f'{where}: укажите пары номер строки → код МКБ')
+        if mode == 'строки_по_списку':
+            names, keys = src.get('названия'), src.get('ключи_строк')
+            if not isinstance(names, list) or not isinstance(keys, list) or not keys or \
+                    len(names) != len(keys) or not all(
+                        isinstance(item, list) and len(item) == 2 and all(item) for item in keys):
+                v.err(f'{where}: каждому названию нужна пара [номер строки, код МКБ]')
+            elif len(set(names)) != len(names) or len({r[0] for r in keys}) != len(names):
+                v.err(f'{where}: повторяются названия или номера строк')
+        if not isinstance(src.get('графы'), int) or src['графы'] < 1:
+            v.err(f'{where}: неверная длина нумерации граф')
         for fld, spec in cols.items():
             n = spec.get('колонка') if isinstance(spec, dict) else spec
             if not isinstance(n, int) or n < 0:
                 v.err('%s: колонка "%s" должна быть целым >= 0' % (where, fld))
-        if mode == 'строки_по_списку' and not src.get('названия'):
-            v.err('%s: режим "строки_по_списку" требует "названия"' % where)
 
     def check_src_col(ref, where):
         sname, dot, cname = str(ref).partition('.')

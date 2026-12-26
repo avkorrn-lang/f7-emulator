@@ -309,6 +309,8 @@ class EditorState:
             b = parent.get('наследует') or None
 
     def save(self):
+        if self.name in ('Ф7-2026', 'ФСН-7'):
+            raise ProfileError('Встроенный профиль защищён. Укажите имя наследника.')
         if not self.name or not self.base:
             raise ProfileError('Заполните «Файл редакции» и «Основа».')
         self._check_cycles()
@@ -338,7 +340,7 @@ class ProfileEditor(ttk.Frame):
 
     MASKS_HINT = {
         'итог_2200': 'итоговая строка листа 2200',
-        'итог_2200_по_названию': 'итог листа 2200 по одному названию',
+        'итог_2200_по_названию': 'итог 01 листа 2200 для визуальных и заболеваемости',
         'итог_2200_онко': 'итог листа 2200 для онкозапущенности',
         'итог_2100': 'итоговая строка листа 2100',
         'умершие_2120': 'умершие листа 2120',
@@ -1020,8 +1022,8 @@ class ProfileEditor(ttk.Frame):
             messagebox.showerror('Файл редакции', str(e))
             self._status(str(e), bad=True)
             return
-        if not self.state.base:
-            self.state.start_new('Ф7-2026')   # базу не редактируем: новая правка
+        if not self.state.base or name == 'ФСН-7':
+            self.state.start_new(name)   # базу не редактируем: новая правка
             messagebox.showinfo(
                 'Базовая редакция',
                 '«%s» — базовый (корневой) профиль, его не редактируют:\n'

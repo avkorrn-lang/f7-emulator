@@ -17,10 +17,10 @@ import tempfile
 import threading
 
 import converter
-from core.paths import app_dir
+from core.controls import control_rows, verify_cells
 from core.profile import load_profile, list_editions
 from core.builder import (collect_table_rows, collect_pivot, collect_zab,
-                          load_mkb, FormMismatch)
+                          load_mkb, FormMismatch, check_sanity_rules)
 from core.reporter_table import build_table_report
 from core.reporter_pivot import build_pivot_report
 from core.reporter_zab import build_zab_report, load_plans
@@ -64,6 +64,7 @@ def default_settings():
         'month': 11,
         'year': 2026,
         'profile': 'Ф7-2026',
+        'yearly_profile': 'Ф7-2026',
         'report': 'зно',
     }
 
@@ -80,50 +81,6 @@ def resolved_profile(name):
 
 # ==================== конвертация ====================
 
-def compute_mapping(folder):
-    """Сырое имя -> каноническое (та же логика решений, что в конвертере,
-    без диалогов). Возвращает {raw_filename: canonical|None}."""
-    out = {}
-    try:
-        custom = converter.load_custom_mapping()
-    except Exception:
-        custom = {}
-    files = [f for f in os.listdir(folder)
-             if os.path.isfile(os.path.join(folder, f))
-             and f.lower().endswith(('.xls', '.xlsx'))
-             and not f.startswith('~$')]
-    for filename in files:
-        canonical = None
-        if filename in custom:
-            val = custom[filename]
-            canonical = val[:-5] if val.endswith('.xlsx') else val
-        else:
-            canonical = converter.get_canonical_name(filename, custom)
-            if not canonical:
-                path = os.path.join(folder, filename)
-                try:
-                    extracted = converter.extract_name_from_sheet(path)
-                except Exception:
-                    extracted = None
-                if extracted:
-                    cleaned = converter.sanitize_filename(extracted)
-                    simplified = converter.simplify_extracted_name(cleaned)
-                    proposed = converter.clean_original_filename(filename) \
-                        if converter.is_bad_name(simplified) else simplified
-                    proposed = converter.sanitize_filename(proposed).capitalize()
-                else:
-                    proposed = converter.sanitize_filename(
-                        converter.clean_original_filename(filename)).capitalize()
-                if proposed in converter.CANONICAL_NAMES:
-                    canonical = proposed
-        if canonical and canonical.endswith('.xlsx'):
-            canonical = canonical[:-5]
-        if canonical and canonical not in converter.CANONICAL_NAMES:
-            canonical = None
-        out[filename] = canonical
-    return out
-
-
 class ConvertedFolders:
     """Конвертированные копии папок юзера + карта имён."""
 
@@ -138,20 +95,23 @@ class ConvertedFolders:
         self.trace = trace_mod.TraceLog()
 
         def conv(folder, sub):
-            if not folder or not os.path.isdir(folder):
+            if not folder:
                 return None
             out = os.path.join(self.tmp_root, sub)
+            mapping = {}
             converter.convert_folder(folder, output_folder=out,
                                      log_callback=lambda *a: None,
-                                     parent_window=None, strict=False)
-            mapping = compute_mapping(folder)
+                                     strict=True, mapping=mapping)
             for raw, canonical in mapping.items():
-                if canonical:
-                    self.trace.add_mapping(raw, canonical + '.xlsx')
+                self.trace.add_mapping(raw, canonical + '.xlsx', sub)
             return out
 
-        self.current = conv(current_folder, 'current')
-        self.yearly = conv(yearly_folder, 'yearly')
+        try:
+            self.current = conv(current_folder, 'current')
+            self.yearly = conv(yearly_folder, 'yearly')
+        except Exception:
+            self.cleanup()
+            raise
         return self
 
     def cleanup(self):
@@ -165,7 +125,7 @@ def _noop(*_a, **_k):
     pass
 
 
-def run_report(profile, report_key, conv, month, year):
+def run_report(profile, report_key, conv, month, year, *, yearly_profile=None):
     """Прогнать один отчёт через реальные коллекторы и рендер.
 
     conv: ConvertedFolders. Возвращает dict:
@@ -180,14 +140,28 @@ def run_report(profile, report_key, conv, month, year):
     tl.raw_to_canonical = dict(conv.trace.raw_to_canonical)
     tl.canonical_to_raw = dict(conv.trace.canonical_to_raw)
 
-    result = {'key': report_key, 'type': rtype, 'skipped': [],
-              'trace': tl, 'file': None, 'error': None, 'profile':
-                  profile.get('редакция')}
-    restore = trace_mod.install(tl)
+    annual = yearly_profile or profile
+
+    def traced_source(path):
+        is_yearly = os.path.dirname(path) == conv.yearly
+        return trace_mod.TracingSourceFile(
+            path, tl, 'yearly' if is_yearly else 'current',
+            (annual if is_yearly else profile)['редакция'])
+
+    result = {'key': report_key, 'type': rtype, 'skipped': [], 'warnings': [],
+              'trace': tl, 'file': None, 'error': None, 'profile': profile['редакция'],
+              'yearly_profile': annual['редакция'], 'annual_sources': annual['исходники']}
     try:
+        for _ in control_rows(profile, [report_key], conv.current, conv.yearly, annual,
+                              year=year, log=result['warnings'].append):
+            pass
         if rtype == 'таблица':
             rows, skipped = collect_table_rows(
-                profile, report_key, conv.current, conv.yearly, log=_noop)
+                profile, report_key, conv.current, conv.yearly, log=_noop,
+                yearly_profile=annual, source_factory=traced_source)
+            checks = [c for c in profile.get('проверки', []) if c.get('отчёт') == report_key]
+            result['warnings'].extend(check_sanity_rules(dict(profile, проверки=checks), rows,
+                                                          log=_noop))
             result['rows'] = rows
             result['skipped'] = skipped
             result['file'] = build_table_report(
@@ -196,7 +170,8 @@ def run_report(profile, report_key, conv, month, year):
             mkb = load_mkb(BASE_DIR, profile.get('справочники', {}).get(
                 'мкб', 'СправочникМКБ.xlsx'))
             data = collect_pivot(profile, report_key, conv.current,
-                                 conv.yearly, mkb, log=_noop)
+                                 conv.yearly, mkb, log=_noop,
+                                 yearly_profile=annual, source_factory=traced_source)
             result['data'] = data
             result['skipped'] = []
             result['mkb'] = mkb
@@ -204,19 +179,23 @@ def run_report(profile, report_key, conv, month, year):
                 rep, data, month, year, out_dir, log=_noop)
         elif rtype == 'шаблон':
             form_data, skipped = collect_zab(
-                profile, report_key, conv.current, log=_noop)
+                profile, report_key, conv.current, log=_noop, source_factory=traced_source)
             result['form_data'] = form_data
             result['skipped'] = skipped
             result['file'] = build_zab_report(
                 rep, form_data, month, year, out_dir, BASE_DIR, log=_noop)
         else:
             result['error'] = 'неизвестный тип отчёта: %r' % rtype
+        if result['file']:
+            # Пользовательский профиль можно исследовать даже при расхождении.
+            # При этом показываем расхождение явно, не выдаём его за успех.
+            issues = verify_cells(profile, report_key, result['file'], conv.current,
+                                  conv.yearly, annual)
+            result['warnings'].extend(issues)
     except FormMismatch as e:
         result['error'] = 'форма не соответствует редакции: %s' % e
     except Exception as e:
         result['error'] = '%s: %s' % (type(e).__name__, e)
-    finally:
-        restore()
     return result
 
 
@@ -245,17 +224,18 @@ def grid_table(profile, report_key, run, month=11, year=2026):
     return {'title': title, 'headers': headers, 'rows': rows}
 
 
-def grid_pivot(profile, report_key, run):
+def grid_pivot(profile, report_key, run, month=11, year=2026):
     """Сетка сводного отчёта: районы x (локализация, мера)."""
     data = run.get('data')
     if not data:
         return None
+    rep = profile['отчёты'][report_key]
     sub = ['м1', 'м2', '%']
     out = {'локализации': data['локализации'],
            'районы': data['районы'],
            'values': {d: {l: v for l, v in vals.items()}
                       for d, vals in data['значения'].items()},
-           'sub': sub}
+           'sub': sub, 'headers': [_subst(h, month, year) for h in rep['подзаголовки']]}
     return out
 
 

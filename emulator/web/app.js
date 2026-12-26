@@ -71,8 +71,6 @@ async function init() {
   } else {
     status('Задайте папку с исходниками (кнопка «…») и нажмите «Пересчитать».');
   }
-  const rep = STATE.settings.report;
-  if (rep && GRIDS[rep]) selectReport(rep);
 }
 
 function fillHeader() {
@@ -94,6 +92,9 @@ function fillHeader() {
   }
   if (STATE.profile && [...sel.options].some(o => o.value === STATE.profile))
     sel.value = STATE.profile;
+  const annual = $('selYearlyProfile');
+  annual.replaceChildren(...Array.from(sel.options, o => o.cloneNode(true)));
+  annual.value = s.yearly_profile || STATE.profile;
   if (STATE.profile_error) status('Ошибка профиля: ' + STATE.profile_error, true);
 }
 
@@ -104,18 +105,30 @@ async function recalcAll() {
   $('btnRecalc').disabled = true;
   const r = await post('/api/recalc');
   $('btnRecalc').disabled = false;
-  if (r.error) { status(r.error, true); toast(r.error, true); return; }
+  CUR_CELL = null;
+  CUR_HIGHLIGHTS = [];
+  showView('report');
+  for (const id of ['graph', 'cellHead', 'nodeDetails']) $(id).replaceChildren();
+  if (r.error) {
+    GRIDS = {};
+    renderTabs();
+    renderReport(CUR_REPORT);
+    status(r.error, true);
+    toast(r.error, true);
+    return;
+  }
   GRIDS = r.grids || {};
-  renderTabs();
   if (!CUR_REPORT || !GRIDS[CUR_REPORT])
     CUR_REPORT = STATE.settings.report in GRIDS
       ? STATE.settings.report : (Object.keys(GRIDS)[0] || null);
+  renderTabs();
   if (CUR_REPORT) renderReport(CUR_REPORT);
   const errs = Object.entries(GRIDS).filter(([, g]) => g.error);
+  const warnings = Object.values(GRIDS).flatMap(g => g.warnings || []);
   status(errs.length
     ? `Готово с ошибками: ${errs.map(([k]) => k).join(', ')} — ${errs[0][1].error}`
-    : `Готово: ${Object.keys(GRIDS).length} отчётов, профиль «${r.profile}»`,
-    errs.length > 0);
+    : warnings.length ? warnings[0] : `Готово: ${Object.keys(GRIDS).length} отчётов, профиль «${r.profile}»`,
+    errs.length > 0 || warnings.length > 0);
   STATE = await api('/api/state');
   fillHeader();
 }
@@ -139,6 +152,7 @@ function selectReport(key) {
   CUR_CELL = null;
   CUR_HIGHLIGHTS = [];
   showView('report');
+  for (const id of ['graph', 'cellHead', 'nodeDetails']) $(id).replaceChildren();
   renderTabs();
   renderReport(key);
   post('/api/settings', { report: key });
@@ -167,6 +181,14 @@ function renderReport(key) {
   $('reportMeta').innerHTML =
     `файл: <b>${esc(g.file || '—')}</b>${skip} — ` +
     `<a href="javascript:void(0)" id="lnkOpenFolder">папка отчётов</a>`;
+  if (g.warnings && g.warnings.length) {
+    const warnings = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Предупреждения (' + g.warnings.length + ')';
+    warnings.appendChild(summary);
+    g.warnings.forEach(w => warnings.appendChild(Object.assign(document.createElement('div'), { textContent: w })));
+    $('reportMeta').appendChild(warnings);
+  }
   $('lnkOpenFolder').onclick = () => post('/api/open', {});
 }
 
@@ -184,7 +206,7 @@ function bindCell(td, params) {
     document.querySelectorAll('#report td.selected').forEach(
       x => x.classList.remove('selected'));
     td.classList.add('selected');
-    selectCell({ key: CUR_REPORT, ...params }, true);
+    selectCell(td._params, true);
   };
 }
 
@@ -230,9 +252,9 @@ function renderPivot(grid, box) {
   t.appendChild(trh);
   const trh2 = document.createElement('tr');
   for (const l of grid['локализации'])
-    for (const s of grid.sub) {
+    for (const label of grid.headers) {
       trh2.appendChild(Object.assign(document.createElement('th'),
-        { textContent: s === 'м1' ? 'числ.' : (s === 'м2' ? 'IV' : '%') }));
+        { textContent: label }));
     }
   t.appendChild(trh2);
   for (const d of grid['районы']) {
@@ -317,7 +339,9 @@ async function selectCell(params, jump) {
   q.set('key', params.key);
   for (const k of ['row', 'col', 'район', 'локализация', 'loc', 'sub', 'мера'])
     if (params[k] !== undefined) q.set(k, params[k]);
+  const grid = GRIDS[params.key];
   const r = await api('/api/lineage?' + q.toString());
+  if (CUR_REPORT !== params.key || grid !== GRIDS[params.key]) return;
   if (r.error) {
     $('cellHead').innerHTML = `<span class="badge-err">${esc(r.error)}</span>`;
     $('graph').innerHTML = '';
@@ -353,23 +377,23 @@ function markSelectedCell(params) {
 function renderLineagePanel(tree) {
   window._lastTree = tree;
   const val = tree.value;
-  const edits = {};
-  (function walk(n) {
-    if (n.edit && n.edit.source)
-      edits[n.edit.source] = n.edit.field || edits[n.edit.source];
-    (n.children || []).forEach(walk);
-  })(tree);
-  const chips = Object.keys(edits).map(m =>
-    `<button class="primary btn-edit" data-mask="${esc(m)}" data-field="${esc(edits[m] || '')}"
-      title="Открыть исходник и поправить, откуда берутся данные (для всех МО)">
-      Править «${esc(m)}»</button>`).join('');
+  const edits = new Map();
+  for (const h of CUR_HIGHLIGHTS) {
+    const period = h.period || 'current';
+    edits.set([period, h.source, h.field].join('|'), h);
+  }
+  const chips = [...edits.values()].map(h =>
+    '<button class="primary btn-edit" data-mask="' + esc(h.source) +
+    '" data-period="' + esc(h.period || 'current') + '" data-field="' + esc(h.field || '') +
+    '">' + (h.period === 'yearly' ? 'Годовые' : 'Текущие') +
+    ' · ' + esc(h.field || h.source) + '</button>').join('');
 
   $('cellHead').innerHTML =
     `<b>${esc(tree.label)}</b>` +
     (val !== null && val !== undefined ? ` = <b>${esc(fmtNum(val))}</b>` : '') +
     (chips ? `<div class="chips">${chips}</div>` : '');
   for (const b of $('cellHead').querySelectorAll('.btn-edit')) {
-    b.onclick = () => openSourceView(b.dataset.mask, b.dataset.field);
+    b.onclick = () => openSourceView(b.dataset.mask, b.dataset.field, b.dataset.period);
   }
 
   renderGraph($('graph'), tree, showNode);
@@ -396,7 +420,7 @@ function showNode(n) {
     const b = html;
     d.innerHTML = b;
     const btn = d.querySelector('.btn-edit');
-    if (btn) btn.onclick = () => openSourceView(btn.dataset.mask, btn.dataset.field);
+    if (btn) btn.onclick = () => openSourceView(btn.dataset.mask, btn.dataset.field, n.edit.period);
     return;
   }
   d.innerHTML = html;
@@ -431,14 +455,16 @@ function describeMask(m) {
 }
 
 /* Открыть исходник МО: маска + (опц.) поле, или всё для текущей ячейки. */
-async function openSourceView(maskName, fieldName) {
+async function openSourceView(maskName, fieldName, requestedPeriod) {
   if (!STATE) return;
+  const selected = CUR_CELL;
   let mask = maskName, field = fieldName || null;
 
   // откуда данные сейчас — по последним highlights выбранной ячейки
   let hi = [];
   if (mask) {
-    hi = CUR_HIGHLIGHTS.filter(h => h.source === mask);
+    hi = CUR_HIGHLIGHTS.filter(h => h.source === mask &&
+      (!requestedPeriod || h.period === requestedPeriod) && (!field || h.field === field));
     if (field == null && hi.length) field = hi[0].field || null;
   } else if (CUR_HIGHLIGHTS.length) {
     hi = CUR_HIGHLIGHTS;
@@ -450,7 +476,10 @@ async function openSourceView(maskName, fieldName) {
     return;
   }
 
-  const mc = await api('/api/mask?name=' + encodeURIComponent(mask));
+  const period = requestedPeriod || hi[0]?.period || 'current';
+  const edition = period === 'yearly' ? STATE.settings.yearly_profile : STATE.profile;
+  hi = hi.filter(h => (h.period || 'current') === period);
+  const mc = await api('/api/mask?period=' + period + '&name=' + encodeURIComponent(mask));
   if (!mc.mask) { toast(mc.error || 'маска не найдена', true); return; }
   const maskCfg = mc.mask;
   const fields = Object.keys(maskCfg['колонки'] || {});
@@ -458,23 +487,25 @@ async function openSourceView(maskName, fieldName) {
   if (!field && fields.length) field = fields[0];
 
   const files = await api('/api/files');
+  if (CUR_CELL !== selected) return;
   if (files.error) { toast(files.error, true); return; }
-  const allFiles = (files.files || []).concat(files.yearly || []);
+  const allFiles = (period === 'yearly' ? files.yearly : files.files) || [];
   if (!allFiles.length) { toast('В папке исходников нет файлов', true); return; }
 
   // файл МО для примера: из подсветки (файл этого МО), иначе запомненный
   let file = null;
-  const hiFile = hi.find(h => h.cell && h.cell.file && (
-    allFiles.includes(h.cell.file) ||
-    (files.files || []).includes(h.cell.file)));
+  const hiFile = hi.find(h => h.cell && allFiles.includes(h.cell.file));
   if (hiFile) file = hiFile.cell.file;
-  else {
+  else if (hi.some(h => h.cell && h.cell.file)) {
+    toast('Файл МО не найден в выбранной папке. Пересчитайте отчёты.', true);
+    return;
+  } else {
     const remembered = localStorage.getItem('emu.file');
     if (remembered && allFiles.includes(remembered)) file = remembered;
   }
   if (!file) file = allFiles[0];
 
-  SRC = { mask, field, maskCfg, files: files, file, sheet: null, grid: null };
+  SRC = { mask, field, maskCfg, files, file, sheet: null, grid: null, period, edition };
 
   // заголовок вида
   $('srcCellTitle').innerHTML = CUR_CELL
@@ -483,6 +514,7 @@ async function openSourceView(maskName, fieldName) {
     : `правка привязки «${esc(mask)}»`;
 
   // «откуда сейчас»: карточки по каждой маске
+  $('srcCellTitle').prepend((period === 'yearly' ? 'Годовые' : 'Текущие') + ' · ' + edition + ' · ');
   const box = $('originBox');
   box.innerHTML = '';
   const perMask = {};
@@ -494,7 +526,7 @@ async function openSourceView(maskName, fieldName) {
   for (const srcName of sources) {
     const hh = perMask[srcName] || [];
     const mc2 = srcName === mask ? maskCfg
-      : (await api('/api/mask?name=' + encodeURIComponent(srcName))).mask;
+      : (await api('/api/mask?period=' + period + '&name=' + encodeURIComponent(srcName))).mask;
     const card = document.createElement('div');
     card.className = 'origin-card';
     let place = '';
@@ -530,16 +562,7 @@ async function openSourceView(maskName, fieldName) {
   // селекты файла/листа
   const fs = $('selFile');
   fs.innerHTML = '';
-  for (const f of files.files || []) {
-    const o = document.createElement('option');
-    o.value = f; o.textContent = f;
-    fs.appendChild(o);
-  }
-  for (const f of files.yearly || []) {
-    const o = document.createElement('option');
-    o.value = f; o.textContent = f + ' (годовая папка)';
-    fs.appendChild(o);
-  }
+  for (const f of allFiles) fs.add(new Option(f, f));
   fs.value = file;
 
   $('srcProposal').innerHTML = '';
@@ -576,11 +599,14 @@ function renderFieldSelect(fields, field) {
 }
 
 async function loadSheet() {
-  const fname = SRC.file;
+  const source = SRC;
+  const fname = source.file;
+  $('srcGrid').replaceChildren();
   // желаемый лист: выбранный ранее или лист маски — просим его сразу
   const want = SRC.sheet || SRC.maskCfg['лист'] || null;
-  const sh = await api('/api/sheet?file=' + encodeURIComponent(fname)
+  const sh = await api('/api/sheet?period=' + SRC.period + '&file=' + encodeURIComponent(fname)
     + (want ? '&sheet=' + encodeURIComponent(want) : ''));
+  if (source !== SRC || fname !== SRC.file || want !== (SRC.sheet || SRC.maskCfg['лист'] || null)) return;
   if (sh.error) { $('srcGrid').innerHTML = esc(sh.error); return; }
   const ss = $('selSheet');
   ss.innerHTML = '';
@@ -605,6 +631,7 @@ function highlightSet() {
      {row-col: true} из CUR_HIGHLIGHTS (все маски, попавшие в ячейку). */
   const set = {};
   for (const h of CUR_HIGHLIGHTS) {
+    if ((h.period || 'current') !== SRC.period) continue;
     const c = h.cell || {};
     if (c.sheet && SRC.sheet && String(c.sheet) !== String(SRC.sheet)) continue;
     if (c.file && SRC.file && c.file !== SRC.file) continue;
@@ -693,7 +720,7 @@ async function propose(rowIdx, colIdx) {
   const p = $('srcProposal');
   p.innerHTML = '<div class="field-note">думаю…</div>';
   const r = await post('/api/bind/propose', {
-    mask: SRC.mask, file: SRC.file, sheet: SRC.sheet,
+    mask: SRC.mask, file: SRC.file, sheet: SRC.sheet, period: SRC.period,
     row: rowIdx, col: colIdx, field: SRC.field,
   });
   if (r.error) {
@@ -738,15 +765,15 @@ async function propose(rowIdx, colIdx) {
 }
 
 async function applyPatch(patch) {
-  const cur = (STATE.profiles || []).find(p => p['имя'] === STATE.profile);
+  const cur = (STATE.profiles || []).find(p => p['имя'] === SRC.edition);
   const isInherited = cur && cur['база'] && cur['база'] !== '-';
-  let profile = STATE.profile;
+  let profile = SRC.edition;
   let created = null;
-  if (!isInherited) {
+  if (!isInherited || profile === 'ФСН-7' || STATE.profile === STATE.settings.yearly_profile) {
     // базовый профиль не портим: автоматически создаём файл-наследник
-    const name = STATE.profile + '-правки';
+    const name = profile + (SRC.period === 'yearly' ? '-годовые-правки' : '-правки');
     const cr = await post('/api/profiles/create', {
-      name, base: STATE.profile,
+      name, base: profile, period: SRC.period,
       'описание': 'правки, сделанные в эмуляторе',
     });
     if (cr.error && !String(cr.error).includes('уже существует')) {
@@ -760,7 +787,7 @@ async function applyPatch(patch) {
 }
 
 async function doApply(patch, profile, created) {
-  const rr = await post('/api/bind/apply', { patch, profile });
+  const rr = await post('/api/bind/apply', { patch, profile, period: SRC.period });
   if (rr.error || !rr.ok) { toast(rr.error || 'не применилось', true); return; }
   GRIDS = {};
   for (const [k, g] of Object.entries(rr.grids || {})) GRIDS[k] = g;
@@ -771,10 +798,11 @@ async function doApply(patch, profile, created) {
   showView('report');
   setStep(3);
   const errs = Object.entries(GRIDS).filter(([, g]) => g.error);
+  const warnings = Object.values(GRIDS).flatMap(g => g.warnings || []);
   status(errs.length
     ? `Пересчитано с ошибками: ${errs.map(([k]) => k).join(', ')} — ${errs[0][1].error}`
-    : `Пересчитано: ${Object.keys(GRIDS).length} отчётов, профиль «${profile}»`,
-    errs.length > 0);
+    : warnings.length ? warnings[0] : `Пересчитано: ${Object.keys(GRIDS).length} отчётов, профиль «${profile}»`,
+    errs.length > 0 || warnings.length > 0);
   if (CUR_CELL) await selectCell(CUR_CELL, false);
   toast(created
     ? `Создан профиль «${created}»: правка сохранена в файл и применена ко всем МО`
@@ -924,6 +952,11 @@ $('btnRecalc').onclick = async () => {
 };
 $('selProfile').onchange = async () => {
   await post('/api/settings', { profile: $('selProfile').value });
+  STATE = await api('/api/state');
+  await recalcAll();
+};
+$('selYearlyProfile').onchange = async () => {
+  await post('/api/settings', { yearly_profile: $('selYearlyProfile').value });
   STATE = await api('/api/state');
   await recalcAll();
 };

@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 from . import state, bindings, profiles_edit, lineage
+from core.controls import run_session
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web')
 
@@ -23,38 +24,42 @@ class EmuState:
 
     def __init__(self):
         self.settings = state.default_settings()
-        self.settings.update(state.load_settings())
+        saved = state.load_settings()
+        self.settings.update(saved)
+        self.settings['yearly_profile'] = saved.get('yearly_profile') or self.settings['profile']
         self.runs = {}          # key -> run
         self.conv = None        # ConvertedFolders
-        self.conv_key = None    # (current, yearly) для кэша конвертации
         self.profile_name = self.settings.get('profile', 'Ф7-2026')
-        self.resolved = None
+        self.resolved = self.annual = None
         self.lock = threading.Lock()
 
     def ensure_profile(self):
         try:
             self.resolved = state.resolved_profile(self.profile_name)
+            self.annual = state.resolved_profile(self.settings['yearly_profile'])
             return None
         except Exception as e:
-            self.resolved = None
+            self.resolved = self.annual = None
             return str(e)
 
     def ensure_conv(self):
         cur = self.settings.get('current_folder', '')
         yrl = self.settings.get('yearly_folder', '')
-        key = (cur, yrl)
-        if self.conv_key == key and self.conv is not None:
-            return None
         if self.conv is not None:
             self.conv.cleanup()
+            self.conv = None
         if not cur or not os.path.isdir(cur):
             return 'не задана папка текущих исходников'
-        self.conv = state.ConvertedFolders().prepare(cur, yrl or None)
-        self.conv_key = key
+        try:
+            self.conv = state.ConvertedFolders().prepare(cur, yrl or None)
+        except RuntimeError as exc:
+            return str(exc)
         return None
 
+    @run_session()
     def recalc(self, report_keys=None):
-        """Пересчитать отчёты (конвертация кэшируется)."""
+        # Пути без изменения ещё не означают, что файлы остались прежними.
+        self.runs = {}
         err = self.ensure_conv()
         if err:
             return err
@@ -64,15 +69,15 @@ class EmuState:
         month = int(self.settings.get('month', 11))
         year = int(self.settings.get('year', 2026))
         keys = report_keys or list(self.resolved['отчёты'])
-        self.runs = {}
         for k in keys:
-            run = state.run_report(self.resolved, k, self.conv, month, year)
+            run = state.run_report(self.resolved, k, self.conv, month, year,
+                                   yearly_profile=self.annual)
             self.runs[k] = run
         return None
 
     def grid_for(self, key):
         run = self.runs.get(key)
-        if not run:
+        if not run or run['error']:
             return None
         month = int(self.settings.get('month', 11))
         year = int(self.settings.get('year', 2026))
@@ -80,7 +85,7 @@ class EmuState:
         if rtype == 'таблица':
             return state.grid_table(self.resolved, key, run, month, year)
         if rtype == 'свод':
-            return state.grid_pivot(self.resolved, key, run)
+            return state.grid_pivot(self.resolved, key, run, month, year)
         if rtype == 'шаблон':
             return state.grid_zab(self.resolved, key, run, month, year)
         return None
@@ -241,16 +246,13 @@ class Handler(BaseHTTPRequestHandler):
                 changed_data = True
             else:
                 EMU.profile_name = EMU.settings.get('profile', 'Ф7-2026')
+            if b.get('yearly_profile') and b['yearly_profile'] != EMU.settings['yearly_profile']:
+                EMU.settings['yearly_profile'] = str(b['yearly_profile']).strip()
+                changed_data = True
             if 'report' in b:
                 EMU.settings['report'] = b['report']      # вкладка — не данные
             if changed_data:
                 EMU.runs = {}
-                if EMU.conv is not None and EMU.conv_key != (
-                        EMU.settings.get('current_folder'),
-                        EMU.settings.get('yearly_folder')):
-                    EMU.conv.cleanup()
-                    EMU.conv = None
-                    EMU.conv_key = None
                 state.save_settings(EMU.settings)
         self._json({'ok': True})
 
@@ -261,6 +263,7 @@ class Handler(BaseHTTPRequestHandler):
             grids[k] = {
                 'type': run['type'],
                 'error': run['error'],
+                'warnings': list(dict.fromkeys(run['warnings'])),
                 'skipped': run['skipped'][:8],
                 'skipped_total': len(run['skipped']),
                 'file': os.path.basename(run['file']) if run['file'] else None,
@@ -281,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
         with EMU.lock:
             key = q.get('key')
             run = EMU.runs.get(key)
-            if not run or not EMU.resolved:
+            if not run or run['error'] or not EMU.resolved:
                 self._json({'error': 'отчёт не рассчитан'}, 400)
                 return
             params = {}
@@ -301,11 +304,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_mask(self, q):
         name = q.get('name')
-        if not EMU.resolved or not name or \
-                name not in EMU.resolved['исходники']:
+        profile = EMU.annual if q.get('period') == 'yearly' else EMU.resolved
+        if not profile or not name or name not in profile['исходники']:
             self._json({'error': 'маска %r не найдена' % name}, 400)
             return
-        self._json({'mask': bindings.mask_context(EMU.resolved, name),
+        self._json({'mask': bindings.mask_context(profile, name),
                     'edit_target': True})
 
     def api_files(self):
@@ -324,19 +327,24 @@ class Handler(BaseHTTPRequestHandler):
                             and not f.startswith('~$'))
         self._json({'files': files, 'yearly': yfiles})
 
+    @staticmethod
+    def _source_path(params):
+        period = params.get('period', 'current')
+        filename = params.get('file', '')
+        if period not in ('current', 'yearly') or not filename:
+            return None
+        folder = EMU.settings.get(period + '_folder')
+        if not folder or os.path.basename(filename) != filename:
+            return None
+        path = os.path.join(folder, filename)
+        return path if os.path.isfile(path) and filename.lower().endswith(('.xls', '.xlsx')) else None
+
     def api_sheet(self, q):
-        fname = q.get('file')
-        sheet = q.get('sheet')
-        folder = EMU.settings.get('current_folder', '')
-        path = os.path.join(folder, fname or '')
-        if not fname or not os.path.isfile(path):
-            yearly = EMU.settings.get('yearly_folder', '')
-            path2 = os.path.join(yearly, fname or '')
-            if yearly and os.path.isfile(path2):
-                path = path2
-            else:
-                self._json({'error': 'файл не найден'}, 400)
-                return
+        fname, sheet = q.get('file'), q.get('sheet')
+        path = self._source_path(q)
+        if not path:
+            self._json({'error': 'файл не найден в выбранном периоде'}, 400)
+            return
         names = bindings.sheets_of(path)
         if not sheet or sheet not in names:
             sheet = names[0] if names else None
@@ -351,18 +359,14 @@ class Handler(BaseHTTPRequestHandler):
         список вариантов (строка/колонка/лист/название) с пробами движка.
         """
         mask_name = b.get('mask')
-        if not EMU.resolved or mask_name not in EMU.resolved['исходники']:
+        profile = EMU.annual if b.get('period') == 'yearly' else EMU.resolved
+        if not profile or mask_name not in profile['исходники']:
             self._json({'error': 'маска %r не найдена' % mask_name}, 400)
             return
-        mask = EMU.resolved['исходники'][mask_name]
-        folder = EMU.settings.get('current_folder', '')
-        path = os.path.join(folder, b.get('file') or '')
-        yearly = EMU.settings.get('yearly_folder', '')
-        if b.get('file') and not os.path.isfile(path) and yearly and \
-                os.path.isfile(os.path.join(yearly, b.get('file') or '')):
-            path = os.path.join(yearly, b.get('file') or '')
-        if not b.get('file') or not os.path.isfile(path):
-            self._json({'error': 'файл исходника не найден'}, 400)
+        mask = profile['исходники'][mask_name]
+        path = self._source_path(b)
+        if not path:
+            self._json({'error': 'файл исходника не найден в выбранном периоде'}, 400)
             return
         sheet = b.get('sheet') or mask.get('лист')
         try:
@@ -375,22 +379,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         for pr in out.get('предложения', []):
             pr['patch_full'] = {'исходники': {mask_name: pr['patch']}}
-        out['mask'] = bindings.mask_context(EMU.resolved, mask_name)
+        out['mask'] = bindings.mask_context(profile, mask_name)
         self._json(out)
 
     def api_apply(self, b):
         patch = b.get('patch') or {}
-        profile = b.get('profile') or EMU.profile_name
+        annual = b.get('period') == 'yearly'
+        profile = b.get('profile') or (EMU.settings['yearly_profile'] if annual else EMU.profile_name)
         with EMU.lock:
             ok, resolved, error, written = profiles_edit.apply_delta(
                 profile, patch)
             if not ok:
                 self._json({'ok': False, 'error': error}, 400)
                 return
-            EMU.profile_name = profile
-            EMU.settings['profile'] = profile
+            if annual:
+                EMU.settings['yearly_profile'] = profile
+            else:
+                EMU.profile_name = profile
+                EMU.settings['profile'] = profile
             state.save_settings(EMU.settings)
-            EMU.resolved = resolved
             err = EMU.recalc()
             if err:
                 self._json({'ok': False, 'error': err}, 500)
@@ -410,8 +417,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': False, 'error': str(e)}, 400)
             return
         with EMU.lock:
-            EMU.profile_name = name
-            EMU.settings['profile'] = name
+            if b.get('period') == 'yearly':
+                EMU.settings['yearly_profile'] = name
+            else:
+                EMU.profile_name = name
+                EMU.settings['profile'] = name
             state.save_settings(EMU.settings)
             EMU.ensure_profile()
         self._json({'ok': True, 'profile': name})

@@ -7,7 +7,7 @@
 
 Папки с «сырыми» файлами (кривые имена, .xls) конвертируются в
 канонические имена, как в GUI. Файлы, которые не удалось распознать
-без диалога, перечисляются в журнале и пропускаются.
+без диалога, останавливают строгую конвертацию с диагностикой.
 """
 
 import argparse
@@ -23,7 +23,6 @@ sys.path.insert(0, BASE_DIR)
 from core.profile import load_profile, list_editions, ProfileError
 from core import pipeline
 import converter
-from structure_validator import validate_folder
 
 
 def convert_cli(folder, temp_dir, label):
@@ -35,15 +34,6 @@ def convert_cli(folder, temp_dir, label):
     except RuntimeError as e:
         print('КОНВЕРТАЦИЯ %s ПРЕРВАНА:\n%s' % (label.upper(), e))
         return None
-    struct_cfg = os.path.join(BASE_DIR, 'config', 'expected_structure.json')
-    if os.path.exists(struct_cfg):
-        errors = validate_folder(converted, struct_cfg, log_callback=print,
-                                 log_file=os.path.join(
-                                     temp_dir, 'структура_%s.txt' % label))
-        if errors:
-            print('ВНИМАНИЕ: структурных ошибок в %s файлах: %d '
-                  '(продолжаем; подробности в логе)'
-                  % (label, sum(len(v) for v in errors.values())))
     return converted
 
 
@@ -56,8 +46,9 @@ def main():
                     help='папка с годовыми файлами Ф7')
     ap.add_argument('--month', type=int, default=11)
     ap.add_argument('--year', type=int, default=2026)
-    ap.add_argument('--edition', default='Ф7-2026',
-                    help='имя редакции (файл profiles/<имя>.json)')
+    ap.add_argument('--current-edition', '--edition', dest='edition', default='Ф7-2026',
+                    help='редакция текущих файлов (по умолчанию Ф7-2026)')
+    ap.add_argument('--yearly-edition', help='редакция годовых (по умолчанию как текущая)')
     ap.add_argument('--out', default=None, help='папка вывода')
     ap.add_argument('--reports', default=None,
                     help='ключи отчётов через запятую (по умолчанию все)')
@@ -73,12 +64,13 @@ def main():
     profiles_dir = os.path.join(BASE_DIR, 'profiles')
     if args.list:
         for name, desc, base in list_editions(profiles_dir):
-            print('  %-24s (база: %s)' % (name, base))
+            print('  %-24s (база: %s) %s' % (name, base, desc))
         return 0
     if not args.current:
         ap.error('--current обязателен (или используйте --list)')
     try:
         profile = load_profile(profiles_dir, args.edition)
+        yearly_profile = load_profile(profiles_dir, args.yearly_edition or args.edition)
     except ProfileError as e:
         print('ПРОФИЛЬ ПОВРЕЖДЁН:\n%s' % e)
         return 2
@@ -89,7 +81,7 @@ def main():
             print('Неизвестный отчёт: %s' % k)
             return 2
     missing = [k for k in keys
-               if profile['отчёты'][k].get('нужны_годовые')
+               if pipeline.report_needs_yearly(profile, k)
                and not (args.yearly and os.path.isdir(args.yearly))]
     if missing:
         print('Этим отчётам нужна папка годовых файлов (--yearly): %s'
@@ -101,14 +93,22 @@ def main():
 
     temp_dir = None
     current, yearly = args.current, args.yearly
-    if not args.no_convert:
+    if args.no_convert:
+        try:
+            converter.check_canonical_folder(current)
+            if any(pipeline.report_needs_yearly(profile, k) for k in keys):
+                converter.check_canonical_folder(yearly)
+        except Exception as exc:
+            print(f'Ошибка чтения канонических форм: {exc}')
+            return 3
+    else:
         temp_dir = tempfile.mkdtemp(prefix='__f7gen2_')
         ok = True
         current = convert_cli(args.current, temp_dir, 'текущих')
         if current is None:
             ok = False
         if ok and args.yearly and any(
-                profile['отчёты'][k].get('нужны_годовые') for k in keys):
+                pipeline.report_needs_yearly(profile, k) for k in keys):
             yearly = convert_cli(args.yearly, temp_dir, 'годовых')
             if yearly is None:
                 ok = False
@@ -120,11 +120,12 @@ def main():
         if args.verify_only:
             result = pipeline.verify_existing(
                 profile, keys, BASE_DIR, current, yearly,
-                args.month, args.year, out_dir, log=print)
+                args.month, args.year, out_dir, log=print, yearly_profile=yearly_profile)
         else:
             result = pipeline.run_pipeline(
                 profile, keys, BASE_DIR, current, yearly,
-                args.month, args.year, out_dir, strict=True, log=print)
+                args.month, args.year, out_dir, strict=True, log=print,
+                yearly_profile=yearly_profile)
         print()
         print('ИТОГ: %s' % result['verdict'])
         if result['errors_file']:

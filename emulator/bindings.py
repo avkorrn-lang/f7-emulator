@@ -15,7 +15,6 @@
 import os
 
 from core.source_reader import SourceFile, SourceError
-from core.numbers import parse_number
 
 
 def _disp(v):
@@ -187,13 +186,18 @@ def _with_trial(mask_cfg, prop, path, sheet, field_name, kind):
     try:
         mask_new = _dm(_copy.deepcopy(mask_cfg), prop['patch'])
         if kind == 'колонка' and field_name:
-            trial = trial_read(mask_new, path, sheet, field_name)
+            if mask_new.get('режим') == 'все_строки':
+                trial = trial_code_read(mask_new, path, sheet, field_name)
+            elif mask_new.get('режим') == 'строки_по_списку':
+                rows = SourceFile(path).read_named_rows(mask_new)
+                trial = {'value': sum(r[field_name] for r in rows.values())}
+            else:
+                trial = trial_read(mask_new, path, sheet, field_name)
         elif kind == 'строка':
             sf = SourceFile(path)
             ri = sf.find_row(sheet, mask_new.get('строка'))
             trial = ({'найдена_строка': ri + 1} if ri is not None
-                     else {'error': 'по этим ключам строка НЕ найдётся '
-                                    '— будет 0'})
+                     else {'error': 'по этим ключам строка не найдётся'})
         elif kind == 'лист':
             trial = {'лист': sheet}
     except Exception as e:
@@ -219,9 +223,13 @@ def propose_names(mask_cfg, row_idx, path, sheet):
     if not name:
         return None, 'в колонке названий пусто'
     names = list(mask_cfg.get('названия', []))
-    if name not in names:
-        names.append(name)
-    patch = {'названия': names}
+    keys = list(mask_cfg.get('ключи_строк', []))
+    number, code = sf.value_at(sheet, row_idx, 1), sf.value_at(sheet, row_idx, 2)
+    if not number or not code or name in names or any(n == number for n, _ in keys):
+        return None, 'нужна новая строка с номером и кодом МКБ'
+    names.append(name)
+    keys.append([number, code])
+    patch = {'названия': names, 'ключи_строк': keys}
     return {'desc': 'строки по списку: + %r (всего %d)'
             % (name, len(names)),
             'target': 'названия', 'patch': patch}, None
@@ -236,13 +244,14 @@ def trial_read(mask_cfg, path, sheet, field_name):
         sf = SourceFile(path)
         row_idx = sf.find_row(sheet, mask_cfg.get('строка'))
         if row_idx is None:
-            return {'error': 'строка по новым ключам НЕ найдена — будет 0'}
+            return {'error': 'строка по новым ключам не найдена'}
         col_cfg = mask_cfg['колонки'][field_name]
         col = col_cfg.get('колонка') if isinstance(col_cfg, dict) else col_cfg
         raw = sf.value_at(sheet, row_idx, col)
         if raw is None:
-            return {'row': row_idx, 'error': 'ячейка пуста — будет 0'}
-        return {'row': row_idx, 'raw': raw, 'value': parse_number(raw, 0.0)}
+            return {'row': row_idx, 'error': 'ячейка пуста'}
+        return {'row': row_idx, 'raw': raw,
+                'value': sf.read_indicator(mask_cfg, col_cfg, field_name)}
     except Exception as e:
         return {'error': str(e)}
 

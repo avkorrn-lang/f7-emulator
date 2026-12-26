@@ -9,9 +9,9 @@
      каноническими именами («Пенза.xlsx», .xls -> .xlsx). Нераспознанные
      файлы предлагается назначить вручную; выбор запоминается в
      custom_mapping.json.
-  2. СТРУКТУРНАЯ ПРОВЕРКА конвертированных файлов (листы 2100/2200/2120).
+  2. СТРУКТУРНАЯ ПРОВЕРКА обеих папок с выбранными масками.
   3. ГЕНЕРАЦИЯ отчётов по профилю редакции + автопроверка против
-     эталона, построенного из того же профиля.
+     контрольных значений исходников и эталона профиля.
 Результат: отчёты в папке «Отчёты/ММ_ГГГГ»; при расхождениях —
 ОШИБКИ_ПРОВЕРКИ.txt рядом с ними.
 """
@@ -38,11 +38,9 @@ from core.profile import load_profile, list_editions, ProfileError
 from core import pipeline
 from editor import ProfileEditor
 import converter
-from structure_validator import validate_folder
 
 PROFILES_DIR = os.path.join(BASE_DIR, 'profiles')
 LOGS_DIR = os.path.join(BASE_DIR, 'logs')
-STRUCT_CONFIG = os.path.join(BASE_DIR, 'config', 'expected_structure.json')
 SETTINGS_PATH = os.path.join(BASE_DIR, 'config', 'settings.json')
 LAST_LOGS = 10
 
@@ -92,6 +90,8 @@ class App:
 
         self.profile = None
         self.edition_name = tk.StringVar()
+        self.yearly_edition_name = tk.StringVar()
+        self.yearly_profile = None
         self.current_folder = tk.StringVar()
         self.yearly_folder = tk.StringVar()
         self.month = tk.IntVar(value=11)
@@ -111,6 +111,7 @@ class App:
             self.year.set(int(cfg['year']))
         if cfg.get('edition'):
             self.edition_name.set(cfg['edition'])
+        self.yearly_edition_name.set(cfg.get('yearly_edition') or self.edition_name.get())
         self._saved_reports = set(cfg.get('reports', []))
 
         self._build_notebook()
@@ -158,12 +159,20 @@ class App:
             ttk.Button(paths, text='Обзор...',
                        command=lambda v=var: self._browse(v)).grid(
                 row=row, column=2, padx=4)
-        ttk.Label(paths, foreground='#666', text=(
-            'Имена файлов могут быть любыми («F7_г. Пенза 9 мес.2026.xls») — '
-            'перед построением отчётов программа сама приведёт их\nк '
-            'каноническим именам и конвертирует .xls в .xlsx; соответствия '
-            'запоминаются в custom_mapping.json.')).grid(
-            row=2, column=0, columnspan=3, sticky='w', padx=8, pady=(0, 4))
+        paths.columnconfigure(1, weight=1)
+        self.current_combo = ttk.Combobox(paths, textvariable=self.edition_name,
+                                          state='readonly', width=24)
+        self.yearly_combo = ttk.Combobox(paths, textvariable=self.yearly_edition_name,
+                                         state='readonly', width=24)
+        for row, combo in enumerate((self.current_combo, self.yearly_combo)):
+            ttk.Label(paths, text='Редакция:').grid(row=row, column=3, **pad)
+            combo.grid(row=row, column=4, **pad)
+        self.current_combo.bind('<<ComboboxSelected>>', self._switch_edition)
+        self.yearly_combo.bind('<<ComboboxSelected>>', self._switch_yearly)
+        ttk.Label(paths, foreground='#555', text=(
+            'Ф7-2026 — классическая форма. ФСН-7 — выгрузка с листом «Параметры». '
+            'В каждой папке должна быть одна редакция.')).grid(
+            row=2, column=0, columnspan=5, sticky='w', padx=8, pady=(0, 4))
 
         period = ttk.LabelFrame(parent, text=' Период ')
         period.pack(fill='x', **pad)
@@ -173,7 +182,7 @@ class App:
         ttk.Label(period, text='Год:').grid(row=0, column=2, **pad)
         ttk.Spinbox(period, from_=2000, to=2100, textvariable=self.year,
                     width=7).grid(row=0, column=3, **pad)
-        ttk.Label(period, text='Редакция форм:').grid(row=0, column=4, **pad)
+        ttk.Label(period, text='Текущие / годовые:').grid(row=0, column=4, **pad)
         self.edition_label = ttk.Label(period, text='—', foreground='#00539B')
         self.edition_label.grid(row=0, column=5, padx=10, sticky='w')
         period.columnconfigure(6, weight=1)
@@ -226,8 +235,16 @@ class App:
         pad = dict(padx=8, pady=6)
         top = ttk.LabelFrame(parent, text=' Редакция форм ')
         top.pack(fill='x', **pad)
-        ttk.Label(top, text='Активная редакция:').grid(row=0, column=0, **pad)
-        self.edition_combo = ttk.Combobox(top, state='readonly', width=32)
+        ttk.Label(top, text='Текущие формы:').grid(row=0, column=0, **pad)
+        self.edition_combo = ttk.Combobox(top, state='readonly', width=28,
+                                           textvariable=self.edition_name)
+        ttk.Label(top, text='Годовые формы:').grid(row=1, column=0, **pad)
+        self.annual_combo = ttk.Combobox(top, state='readonly', width=28,
+                                         textvariable=self.yearly_edition_name)
+        self.annual_combo.grid(row=1, column=1, **pad)
+        self.annual_combo.bind('<<ComboboxSelected>>', self._switch_yearly)
+        self.yearly_desc = ttk.Label(top, text='—', wraplength=420)
+        self.yearly_desc.grid(row=1, column=3, sticky='w', padx=4)
         self.edition_combo.grid(row=0, column=1, padx=6, pady=6)
         self.edition_combo.bind('<<ComboboxSelected>>', self._switch_edition)
         ttk.Label(top, text='Описание:').grid(row=0, column=2, **pad)
@@ -267,27 +284,42 @@ class App:
             editions = []
         names = [e[0] for e in editions]
         self._editions = {e[0]: e[1] for e in editions}
-        self.edition_combo['values'] = names or ['(профили не найдены)']
+        for combo in (self.current_combo, self.yearly_combo, self.edition_combo, self.annual_combo):
+            combo['values'] = names
         preferred = None
-        if not initial and self.edition_name.get() in names:
+        if self.edition_name.get() in names:
             preferred = self.edition_name.get()
         if preferred is None and 'Ф7-2026' in names:
             preferred = 'Ф7-2026'
         elif not preferred and names:
             preferred = names[0]
         if preferred:
-            self.edition_combo.set(preferred)
+            if self.yearly_edition_name.get() not in names:
+                self.yearly_edition_name.set(preferred)
             self._activate_edition(preferred)
+            self._switch_yearly()
 
     def _switch_edition(self, _event=None):
         name = self.edition_combo.get()
         self._activate_edition(name)
 
+    def _switch_yearly(self, _event=None):
+        name = self.yearly_edition_name.get()
+        try:
+            self.yearly_profile = load_profile(PROFILES_DIR, name)
+            self.yearly_desc.config(text=self._editions.get(name, '')[:300])
+            self.edition_label.config(text=f'{self.edition_name.get()} / {name}')
+            self.log(f'Годовые формы: {name}')
+        except ProfileError as exc:
+            self.yearly_profile = None
+            self.yearly_desc.config(text=str(exc))
+            messagebox.showerror('Годовая редакция повреждена', str(exc))
+
     def _activate_edition(self, name):
         try:
             self.profile = load_profile(PROFILES_DIR, name)
             self.edition_name.set(name)
-            self.edition_label.config(text=name)
+            self.edition_label.config(text=f'{name} / {self.yearly_edition_name.get()}')
             self.edition_desc.config(text=self._editions.get(name, '')[:300])
             self.profile_status.config(
                 text='Профиль загружен и проверен: %s' % name,
@@ -304,6 +336,8 @@ class App:
                 messagebox.showerror('Профиль повреждён', str(e)[:1200])
 
     def _rebuild_report_checks(self):
+        if self.report_vars:
+            self._saved_reports = {k for k, var in self.report_vars.items() if not var.get()}
         for w in self.checks_frame.winfo_children():
             w.destroy()
         self.report_vars.clear()
@@ -392,11 +426,7 @@ class App:
     # ================= конвертация (главный поток — диалоги) =================
 
     def _make_temp_dir(self):
-        temp_dir = os.path.join(
-            tempfile.gettempdir(), '__f7gen2_%s'
-            % datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S'))
-        os.makedirs(temp_dir, exist_ok=True)
-        return temp_dir
+        return tempfile.mkdtemp(prefix='__f7gen2_')
 
     def _convert(self, folder, temp_dir, label):
         """Конвертация папки в канонические имена. Возвращает путь или None."""
@@ -416,85 +446,7 @@ class App:
             self.log('[АВАРИЯ] ' + err)
             messagebox.showerror('Ошибка конвертации', err[-1200:])
             return None
-        self._structure_check(converted, label)
         return converted
-
-    def _structure_check(self, folder, label):
-        """Структурная проверка конвертированных файлов (листы 2100/2200/2120).
-        Возвращает True, если можно продолжать."""
-        if not os.path.exists(STRUCT_CONFIG):
-            return True
-        suffix = '' if label == 'текущих' else '_год'
-        log_path = os.path.join(
-            LOGS_DIR, 'структурная_проверка%s.txt' % suffix)
-        self.log('— Структурная проверка %s файлов...' % label)
-        errors = validate_folder(folder, STRUCT_CONFIG,
-                                 log_callback=self.log, log_file=log_path)
-        if not errors:
-            self.log('[OK] СТРУКТУРА %s ФАЙЛОВ ПРОВЕРЕНА' % label.upper())
-            return True
-        self.log('[ВНИМАНИЕ] Структурных ошибок: %d (подробности: %s)'
-                 % (sum(len(v) for v in errors.values()), log_path))
-        return self._ask_structure_errors(errors, folder, log_path)
-
-    def _ask_structure_errors(self, error_dict, folder, log_path):
-        """Диалог ошибок структуры: «Прервать» / «Всё равно продолжить»."""
-        dialog = tk.Toplevel(self.root)
-        dialog.title('Ошибки структуры')
-        dialog.geometry('720x460')
-        dialog.minsize(600, 400)
-        dialog.grab_set()
-
-        main = ttk.Frame(dialog, padding=10)
-        main.pack(fill='both', expand=True)
-        ttk.Label(main, text='Обнаружены несоответствия в структуре файлов.',
-                  font=('Segoe UI', 10, 'bold')).pack(anchor='w', pady=(0, 5))
-        ttk.Label(main, text='Полный отчёт: %s' % log_path,
-                  font=('Segoe UI', 8), wraplength=650).pack(
-            anchor='w', pady=(0, 10))
-
-        listbox_frame = ttk.Frame(main)
-        listbox_frame.pack(fill='both', expand=True, pady=5)
-        sb = ttk.Scrollbar(listbox_frame, orient='vertical')
-        lb = tk.Listbox(listbox_frame, height=6, font=('Consolas', 9),
-                        yscrollcommand=sb.set)
-        sb.config(command=lb.yview)
-        lb.pack(side='left', fill='both', expand=True)
-        sb.pack(side='right', fill='y')
-        files = sorted(error_dict)
-        for f in files:
-            lb.insert('end', f)
-
-        details = ttk.LabelFrame(main, text='Описание', padding=5)
-        details.pack(fill='both', expand=True, pady=5)
-        txt = tk.Text(details, height=8, wrap='word',
-                      font=('Consolas', 9))
-        txt.pack(fill='both', expand=True)
-
-        def show_details(_event=None):
-            txt.delete('1.0', tk.END)
-            sel = lb.curselection()
-            if sel:
-                for line in error_dict[files[sel[0]]]:
-                    txt.insert(tk.END, line + '\n')
-        lb.bind('<<ListboxSelect>>', show_details)
-        if files:
-            lb.selection_set(0)
-            show_details()
-
-        choice = tk.BooleanVar(value=False)
-        btns = ttk.Frame(dialog)
-        btns.pack(fill='x', side='bottom', pady=10, padx=10)
-        ttk.Button(btns, text='Прервать',
-                   command=lambda: (choice.set(False),
-                                    dialog.destroy())).pack(
-            side='right', padx=5)
-        ttk.Button(btns, text='Всё равно продолжить',
-                   command=lambda: (choice.set(True),
-                                    dialog.destroy())).pack(
-            side='right', padx=5)
-        self.root.wait_window(dialog)
-        return choice.get()
 
     # ================= генерация =================
 
@@ -515,11 +467,12 @@ class App:
             'yearly_folder': self.yearly_folder.get(),
             'month': self.month.get(), 'year': self.year.get(),
             'edition': self.edition_name.get(),
+            'yearly_edition': self.yearly_edition_name.get(),
             'reports': sorted(rk for rk in self.report_vars
                               if rk not in selected),
         })
 
-    def _validate_selection(self, for_verify=False):
+    def _validate_selection(self):
         """Общие проверки перед генерацией/проверкой. Возвращает
         (selected, current, needs_yearly) или None."""
         if not self.profile:
@@ -532,18 +485,14 @@ class App:
             messagebox.showerror('Нет исходников',
                                  'Укажите папку с текущими файлами Ф7.')
             return None
-        if for_verify:
-            selected = list(self.report_keys)
-        else:
-            selected = [rk for rk in self.report_keys
-                        if self.report_vars[rk].get()]
-            if not selected:
-                messagebox.showerror('Нет отчётов',
-                                     'Отметьте хотя бы один отчёт.')
-                return None
-        needs_yearly = any(
-            self.profile['отчёты'][rk].get('нужны_годовые')
-            for rk in selected)
+        selected = [rk for rk in self.report_keys if self.report_vars[rk].get()]
+        if not selected:
+            messagebox.showerror('Нет отчётов', 'Отметьте хотя бы один отчёт.')
+            return None
+        needs_yearly = any(pipeline.report_needs_yearly(self.profile, rk) for rk in selected)
+        if needs_yearly and not self.yearly_profile:
+            messagebox.showerror('Нет редакции', 'Выберите редакцию годовых форм.')
+            return None
         if needs_yearly:
             yearly = self.yearly_folder.get().strip()
             if not yearly or not os.path.isdir(yearly):
@@ -585,11 +534,13 @@ class App:
             self.log('Годовые:   %s' % self.yearly_folder.get().strip())
         self.log('Вывод:     %s' % out_dir)
 
+        profile, annual = self.profile, self.yearly_profile
+
         def job():
             return pipeline.run_pipeline(
-                self.profile, selected, BASE_DIR, converted_current,
+                profile, selected, BASE_DIR, converted_current,
                 converted_yearly, month, year, out_dir, strict=True,
-                log=self.log)
+                log=self.log, yearly_profile=annual)
 
         self._start_worker(job, temp_dir, lambda res: self._done_generate(
             res, out_dir))
@@ -624,7 +575,7 @@ class App:
 
     def _verify_existing(self):
         """Проверка уже сгенерированных отчётов без их пересоздания."""
-        checked = self._validate_selection(for_verify=True)
+        checked = self._validate_selection()
         if checked is None:
             return
         selected, current, needs_yearly = checked
@@ -657,10 +608,12 @@ class App:
         self.log('ПРОВЕРКА ГОТОВЫХ ОТЧЁТОВ: %s | %d мес. %d г. | папка: %s'
                  % (self.edition_name.get(), month, year, out_dir))
 
+        profile, annual = self.profile, self.yearly_profile
+
         def job():
             return pipeline.verify_existing(
-                self.profile, selected, BASE_DIR, converted_current,
-                converted_yearly, month, year, out_dir, log=self.log)
+                profile, selected, BASE_DIR, converted_current,
+                converted_yearly, month, year, out_dir, log=self.log, yearly_profile=annual)
 
         self._start_worker(job, temp_dir, self._done_verify)
 
@@ -672,7 +625,7 @@ class App:
         self.log('ИТОГ: %s' % result['verdict'])
         if result['verdict'] == 'ПРОЙДЕНА':
             messagebox.showinfo('Проверка пройдена',
-                                'Все отчёты соответствуют эталону профиля.')
+                                'Выбранные отчёты совпали с исходными ячейками и эталоном.')
         else:
             messagebox.showwarning(
                 'Проверка не пройдена',
@@ -719,29 +672,26 @@ class App:
     # ================= профиль на исходниках =================
 
     def _test_profile(self):
-        name = self.edition_combo.get()
-        if not self.profile:
-            messagebox.showerror('Нет редакции',
-                                 'Сначала выберите редакцию.')
+        checked = self._validate_selection()
+        if not checked:
             return
-        current = self.current_folder.get().strip()
-        if not current or not os.path.isdir(current):
-            messagebox.showerror(
-                'Нет исходников',
-                'Укажите папку с текущими файлами Ф7 на вкладке «Генерация».')
-            return
-        self.log('')
-        self.log('Проверка профиля "%s" на исходниках: %s' % (name, current))
+        selected, current, needs_yearly = checked
+        profile, annual = self.profile, self.yearly_profile
+        name = self.edition_label['text']
+        year = self.year.get()
         temp_dir = self._make_temp_dir()
         converted = self._convert(current, temp_dir, 'текущих')
-        if not converted:
+        yearly = None
+        if converted and needs_yearly:
+            yearly = self._convert(self.yearly_folder.get().strip(), temp_dir, 'годовых')
+        if not converted or (needs_yearly and not yearly):
             shutil.rmtree(temp_dir, ignore_errors=True)
             return
 
         def job():
             return pipeline.run_sanity_checks(
-                self.profile, BASE_DIR, converted,
-                self.yearly_folder.get().strip(), log=self.log)
+                profile, BASE_DIR, converted, yearly, log=self.log,
+                report_keys=selected, yearly_profile=annual, year=year)
 
         def on_done(issues):
             if not issues:

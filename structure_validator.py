@@ -1,179 +1,204 @@
-# structure_validator.py
+"""Независимая проверка структуры Ф7 непосредственно по ячейкам Excel.
+
+Паспорт отчётов правится пользователем. Здесь только контрольные признаки двух
+известных выгрузок. Не используем SourceFile, pandas и коллекторы генератора.
+"""
+
 import os
-import json
+import re
+from contextvars import ContextVar
+from contextlib import contextmanager
+
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
-def load_structure_config(config_path):
-    with open(config_path, 'r', encoding='utf-8') as f:
-        return json.load(f)
 
-def find_marker_row(ws, markers):
-    """
-    Ищет строку, первые len(markers) ячеек которой строго равны markers.
-    Возвращает индекс строки (1-based) или None.
-    """
-    for r in range(1, ws.max_row + 1):
-        row_vals = [str(ws.cell(row=r, column=c).value).strip() for c in range(1, len(markers) + 1)]
-        if row_vals == markers:
-            return r
-    return None
+class InvalidForm(ValueError):
+    pass
 
-def normalize_code(code):
-    """Приводит код МКБ к единому формату: удаляет пробелы, переносы строк, приводит к верхнему регистру."""
-    if code is None:
-        return ""
-    return "".join(str(code).strip().split()).upper()
 
-def normalize_name(name):
-    """Приводит название локализации к единому формату для поиска ключевых слов."""
-    if name is None:
-        return ""
-    return " ".join(str(name).strip().split()).lower()
+_books = ContextVar('control_books', default=None)
 
-def validate_file(filepath, config, log_callback=None):
-    errors = []
-    fname = os.path.basename(filepath)
+
+@contextmanager
+def control_session():
+    token = _books.set({})
     try:
-        wb = load_workbook(filepath, data_only=True)
-    except Exception as e:
-        errors.append(f"Не удалось открыть файл {fname}: {e}")
-        return errors
+        yield
+    finally:
+        _books.reset(token)
 
-    sheets_config = config.get("sheets", {})
-    for sheet_name in ["2100", "2200"]:
-        if sheet_name not in wb.sheetnames:
-            errors.append(f"Отсутствует обязательный лист '{sheet_name}' в {fname}")
-            continue
 
-        ws = wb[sheet_name]
-        sheet_conf = sheets_config.get(sheet_name, {})
-        markers = sheet_conf.get("column_markers_row", ["1","2","3"])
-
-        # 1. Найти строку с маркерами колонок
-        marker_row_idx = find_marker_row(ws, markers)
-        if marker_row_idx is None:
-            errors.append(f"Не найдена строка с маркерами колонок {markers} на листе {sheet_name} в {fname}")
-            continue
-
-        # 2. Проверить, что строка 01 следует сразу после маркеров
-        row_after_markers = marker_row_idx + 1
-        if row_after_markers > ws.max_row:
-            errors.append(f"Нет данных после маркеров на листе {sheet_name} в {fname}")
-            continue
-        b_val = str(ws.cell(row=row_after_markers, column=2).value).strip()
-        a_val = str(ws.cell(row=row_after_markers, column=1).value).strip()
-        if b_val != "01" or "Злокачественные новообразования" not in a_val:
-            errors.append(f"Строка 01 (ЗНО всего) не найдена сразу после маркеров на листе {sheet_name} в {fname}")
-        else:
-            # Проверка числовых значений в строке 01
-            for col_idx in sheet_conf.get("check_numeric_in_row_01", [4,5,7,8,9]):
-                if col_idx <= ws.max_column:
-                    val = ws.cell(row=row_after_markers, column=col_idx).value
-                    if val is not None:
-                        try:
-                            float(val)
-                        except (ValueError, TypeError):
-                            errors.append(f"Нечисловое значение в {fname}, лист {sheet_name}, строка 01, колонка {col_idx}: '{val}'")
-
-        # 3. Проверить обязательные строки и соответствие кодов МКБ и названий
-        mandatory_rows = sheet_conf.get("mandatory_rows", {})
-        numbered_rows = mandatory_rows.get("numbered", [])
-        special_rows = mandatory_rows.get("special", [])
-        allow_missing_zero = sheet_conf.get("allow_missing_zero_rows", [])
-        row_code_map = sheet_conf.get("row_code_map", {})
-
-        found_numbers = {}
-        for r in range(marker_row_idx+1, ws.max_row+1):
-            b_val = str(ws.cell(row=r, column=2).value).strip()
-            if b_val.isdigit():
-                found_numbers[b_val] = r
-            a_val = str(ws.cell(row=r, column=1).value).strip()
-            if "Прочие" in a_val:
-                found_numbers["Прочие"] = r
-
-        for num in numbered_rows:
-            if num not in found_numbers:
-                if num in allow_missing_zero:
-                    continue
-                errors.append(f"Отсутствует обязательная строка с номером {num} на листе {sheet_name} в {fname}")
-        for spec in special_rows:
-            if spec not in found_numbers:
-                errors.append(f"Отсутствует обязательная строка '{spec}' на листе {sheet_name} в {fname}")
-
-        # Проверка кодов МКБ и названий
-        for num, expected in row_code_map.items():
-            if num in found_numbers:
-                row_idx = found_numbers[num]
-                actual_code = ws.cell(row=row_idx, column=3).value
-                if normalize_code(actual_code) != normalize_code(expected.get("code", "")):
-                    errors.append(f"Несоответствие кода МКБ в строке {num} на листе {sheet_name} в {fname}: ожидается '{expected.get('code','')}', фактически '{actual_code}'")
-
-                # Проверка названия по ключевым словам
-                name_keywords = expected.get("name_keywords", [])
-                if name_keywords:
-                    actual_name = ws.cell(row=row_idx, column=1).value
-                    actual_name_norm = normalize_name(actual_name)
-                    missing_keywords = [kw for kw in name_keywords if normalize_name(kw) not in actual_name_norm]
-                    if missing_keywords:
-                        errors.append(f"Несоответствие названия в строке {num} на листе {sheet_name} в {fname}: отсутствуют ключевые слова {missing_keywords} в '{actual_name}'")
-
-        if log_callback and not errors:
-            log_callback(f"   ✅ {fname} лист {sheet_name} – структура в порядке")
-
-    # 2120
-    if "2120" in wb.sheetnames:
-        ws2120 = wb["2120"]
-        sheet_conf_2120 = sheets_config.get("2120", {})
-        markers_2120 = sheet_conf_2120.get("column_markers_row", ["1","2","3","4","5","6"])
-        marker_row_2120 = find_marker_row(ws2120, markers_2120)
-        if marker_row_2120 is None:
-            errors.append(f"Не найдена строка с маркерами колонок {markers_2120} на листе 2120 в {fname}")
-        else:
-            data_row = marker_row_2120 + sheet_conf_2120.get("data_row_after_markers", 1)
-            if data_row > ws2120.max_row:
-                errors.append(f"Нет данных после маркеров на листе 2120 в {fname}")
-            else:
-                for cell_idx in sheet_conf_2120.get("check_numeric_cells", []):
-                    val = ws2120.cell(row=data_row, column=cell_idx).value
-                    if val is not None:
-                        try:
-                            float(val)
-                        except (ValueError, TypeError):
-                            errors.append(f"Нечисловое значение в {fname}, лист 2120, ячейка ({data_row},{cell_idx}): '{val}'")
+def _cells(path):
+    cache = _books.get()
+    if cache is not None and path in cache:
+        return cache[path]
+    wanted = {'2000', '2100', '2200', '2120', 'Параметры'}
+    if path.lower().endswith('.xls'):
+        import xlrd
+        with xlrd.open_workbook(path, on_demand=True) as wb:
+            sheets = {}
+            for name in wanted.intersection(wb.sheet_names()):
+                ws = wb.sheet_by_name(name)
+                sheets[name] = [ws.row_values(i) for i in range(ws.nrows)]
     else:
-        errors.append(f"Лист 2120 отсутствует в {fname}")
+        wb = load_workbook(path, read_only=True, data_only=True)
+        try:
+            sheets = {name: list(wb[name].values)
+                      for name in wanted.intersection(wb.sheetnames)}
+        finally:
+            wb.close()
+    if cache is not None:
+        cache[path] = sheets
+    return sheets
 
-    wb.close()
-    if log_callback:
-        if not errors:
-            log_callback(f"   ✅ {fname} – структура в порядке")
+
+def _text(v):
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return '' if v is None else str(v).strip()
+
+
+class ControlBook:
+    """Нумерация строк и граф здесь, как на бланке, с единицы."""
+
+    def __init__(self, path, profile):
+        self.path = os.fspath(path)
+        self.period = 'форма'
+        self.edition = profile['редакция']
+        self.modern = profile.get('формат') == 'ФСН'
+        self.offset = int(profile.get('сдвиг_итога_2200', 0))
+        self.sheets = _cells(self.path)
+        self.headers = {}
+        self.index = {}
+
+    def header(self, sheet):
+        if sheet not in self.sheets:
+            raise InvalidForm(f'отсутствует лист {sheet}')
+        if sheet not in self.headers:
+            n = {'2000': 5, '2100': 9, '2200': 10, '2120': 6}[sheet]
+            marker = [str(i) for i in range(1, n + 1)]
+            rows = self.sheets[sheet]
+            matches = [i for i, r in enumerate(rows) if list(map(_text, r[:n])) == marker]
+            if sheet == '2000':
+                # На следующих страницах бланка та же нумерация перед другими строками.
+                matches = [i for i in matches if i+1 < len(rows) and
+                           tuple(map(_text, rows[i+1][1:3])) == ('М', '01')]
+            if len(matches) != 1:
+                raise InvalidForm(f'{sheet}: ожидалась одна строка нумерации граф 1–{n}')
+            self.headers[sheet] = matches[0]
+            by_number = {}
+            for i in range(matches[0]+1, len(rows)):
+                key = _text(rows[i][2 if sheet == '2000' else 1])
+                by_number.setdefault(key, []).append(i)
+            self.index[sheet] = by_number
+        return self.headers[sheet]
+
+    def row(self, sheet, number, expected=None):
+        header = self.header(sheet)
+        if sheet == '2120':
+            if header+1 >= len(self.sheets[sheet]):
+                raise InvalidForm('2120: нет строки под нумерацией граф')
+            return header+1
+        key = f'{number:02}'
+        found = self.index[sheet].get(key, [])
+        if len(found) != 1:
+            raise InvalidForm(f'{sheet}: строка {key} должна быть одна, найдено {len(found)}')
+        i = found[0]
+        cells = self.sheets[sheet][i]
+        if sheet == '2000':
+            if _text(cells[1]) != ('М' if number == 1 else 'Ж'):
+                raise InvalidForm(f'2000: строка {key}, неверный пол')
+            if number == 1 and _text(cells[3]) != 'C00-96':
+                raise InvalidForm('2000: не распознан код итога в графе 4')
+            if number == 2 and bool(_text(cells[0])) == self.modern:
+                raise InvalidForm('2000: структура заголовка не соответствует редакции')
         else:
-            for err in errors:
-                log_callback(f"   ❌ {err}")
-    return errors
+            if number == 1:
+                expected = 'C00-C96' if self.modern else 'C00-96'
+            code = ''.join(_text(cells[2]).split())
+            if expected and code != expected:
+                raise InvalidForm(f'{sheet}, строка {key}: код {code!r}, ожидался {expected}. '
+                                  'Проверьте редакцию и состав папки')
+        return i
 
-def validate_folder(folder, config_path, log_callback=None, log_file=None):
-    config = load_structure_config(config_path)
-    error_dict = {}
-    report_lines = []
-    files = [f for f in os.listdir(folder) if f.lower().endswith('.xlsx') and not f.startswith('~$')]
-    for file in files:
-        filepath = os.path.join(folder, file)
-        errs = validate_file(filepath, config, log_callback=None)
-        if errs:
-            error_dict[file] = errs
-        status = "ОШИБКИ" if errs else "ОК"
-        report_lines.append(f"{file}: {status}")
-        if errs:
-            for e in errs:
-                report_lines.append(f"   - {e}")
+    def value(self, sheet, number, col, expected=None):
+        i = self.row(sheet, number, expected)
+        if sheet == '2200' and number == 1:
+            col += self.offset
+        cells = self.sheets[sheet][i]
+        text = _text(cells[col-1] if col <= len(cells) else None)
+        text = text.replace(' ', '').replace('\xa0', '')
+        if not re.fullmatch(r'\d+(?:[.,]0+)?', text):
+            raise InvalidForm(f'{self.period}, {self.edition}, {sheet}!{get_column_letter(col)}{i+1}: '
+                              'нужно целое неотрицательное число, получено '
+                              + (repr(text) if text else 'пустое значение'))
+        return int(re.split('[.,]', text)[0])
 
-    if log_file:
-        os.makedirs(os.path.dirname(log_file), exist_ok=True)
-        with open(log_file, 'w', encoding='utf-8') as f:
-            f.write("\n".join(report_lines))
+    def check_edition(self, annual=False):
+        if not self.modern and 'Параметры' in self.sheets:
+            raise InvalidForm('обнаружен лист «Параметры» в классической папке')
+        if annual or '2100' in self.sheets:
+            self.row('2100', 1)
+        if '2200' in self.sheets:
+            self.row('2200', 1)
+        if not annual and '2000' in self.sheets:
+            self.row('2000', 1)
+            self.row('2000', 2)
+        if not self.sheets.keys() & {'2100', '2200', '2000'}:
+            raise InvalidForm('не найдены контрольные листы Ф7')
+
+    def period_warning(self, year, annual):
+        """Период может быть неполным. Пометка «обр.» вообще не задаёт период."""
+        for row in self.sheets.get('Параметры', []):
+            if _text(row[0]).casefold().rstrip(':') == 'период' and len(row) > 1:
+                period = _text(row[1])
+                dates = re.findall(r'\d{2}\.\d{2}\.\d{4}', period)
+                target = year - int(annual)
+                if dates and (any(int(d[-4:]) != target for d in dates) or
+                              annual and dates != [f'01.01.{target}', f'31.12.{target}']):
+                    return f'проверьте период «{period}», ожидается {target} г.'
+        if not self.modern:
+            for row in self.sheets.get('2100', [])[:4]:
+                match = re.search(r'период\s*:.*?(\d{4})', _text(row[0]), re.I)
+                if match and int(match[1]) != year - int(annual):
+                    return f'в заголовке указан {match[1]} г., проверьте период'
+
+
+def validate_file(filepath, config=None, log_callback=None, *, profile=None, annual=False):
+    """Проверка целого бланка. Старый аргумент config оставлен для совместимости."""
+    from core.controls import expected_cells
+    profile = profile or {'редакция': 'Ф7-2026'}
+    try:
+        book = ControlBook(filepath, profile)
+        book.check_edition(annual)
+        if annual:
+            expected_cells('ол', None, book, annual_only=True)
+        else:
+            for key in ('зно', 'дд', 'горпол', 'визуальная', 'онко', 'ол'):
+                expected_cells(key, book, book)
+        return []
+    except Exception as exc:
+        return [f'{os.path.basename(filepath)}, {profile["редакция"]}: {exc}']
+
+
+def validate_folder(folder, config_path=None, log_callback=None, log_file=None, *,
+                    profile=None, annual=False):
+    from converter import source_files
+    errors = {}
+    messages = []
+    for filename in source_files(folder):
+        issues = validate_file(os.path.join(folder, filename), profile=profile, annual=annual)
+        if issues:
+            errors[filename] = issues
+        messages.extend(issues or [filename + ': ОК'])
+    if not messages:
+        messages.append('Нет форм Excel')
+        errors[folder] = messages
     if log_callback:
-        for line in report_lines:
-            log_callback(line)
-
-    return error_dict
+        for msg in messages:
+            log_callback(msg)
+    if log_file:
+        with open(log_file, 'w', encoding='utf-8') as out:
+            out.write('\n'.join(messages) + '\n')
+    return errors
