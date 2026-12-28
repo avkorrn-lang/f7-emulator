@@ -6,6 +6,7 @@
 """
 
 import os
+import re
 from contextlib import contextmanager
 
 from openpyxl import load_workbook
@@ -123,10 +124,93 @@ def _labels(rep, books):
     return labels
 
 
+_CLINICS = tuple(f'Поликлиника_{n}' for n in range(1, 15))
+_CITY_COLUMNS = (2, 4, 5, 7, 8, 10, 11, 12, 14, 15, 17)
+
+
+def clinic_label(rep, stem, current, annual):
+    """Допустима только одна отсутствующая сторона штатной строки Горпол."""
+    if stem not in _CLINICS or (stem in current) == (stem in annual):
+        raise InvalidForm(f'Горпол, {stem}: нужна ровно одна форма номерной поликлиники')
+    mapping = rep['районы'].get('соответствие_файлов', {})
+    label = _labels(rep, [stem]).get(stem)
+    if (not rep.get('нулевые_строки') or not rep.get('годовые_поля')
+            or not label or rep['районы']['порядок'].count(label) != 1
+            or list(mapping.values()).count(label) != 1
+            or not re.fullmatch(r'Поликлиника[. ]№' + stem.split('_')[1], label)):
+        raise InvalidForm(f'Горпол, {stem}: нет однозначной штатной нулевой строки')
+    return label
+
+
+def _check_zero_book(book):
+    from converter import get_canonical_name
+    stem = os.path.splitext(os.path.basename(book.path))[0]
+    if get_canonical_name(book.path, {}) != stem:
+        raise InvalidForm('не подтверждена принадлежность формы поликлинике')
+    # Проверить обязательные графы даже там, где в этом периоде нужна лишь одна.
+    for key in ('зно', 'дд', 'горпол', 'визуальная', 'онко', 'ол'):
+        if any(expected_cells(key, book, book).values()):
+            raise InvalidForm(f'есть ненулевые исходные показатели для отчёта «{key}»')
+    # Смотрим также подгруппы вне масок. Чтение без data_only не позволит
+    # формуле без сохранённого результата выглядеть пустой ячейкой.
+    wb = load_workbook(book.path, read_only=True, data_only=False)
+    try:
+        for sheet, first in (('2000', 5), ('2100', 4), ('2200', 4), ('2120', 1)):
+            start = book.header(sheet) + 2
+            end = start if sheet == '2120' else None
+            rows = wb[sheet].iter_rows(min_row=start, max_row=end, values_only=True)
+            for i, row in enumerate(rows, start):
+                if sheet != '2120':
+                    if list(map(str, row[:5])) == list('12345'):
+                        continue
+                    if sheet == '2000' and str(row[1]).strip().upper() not in ('М', 'Ж'):
+                        # Повторные шапки возрастов между страницами формы.
+                        if not str(row[2]).strip().isdigit():
+                            continue
+                for j, value in enumerate(row[first-1:], first):
+                    text = '' if value is None else str(value).strip()
+                    if text.lower() in ('', 'x', 'х') or re.fullmatch(r'0+([.,]0+)?', text):
+                        continue
+                    raise InvalidForm(f'{sheet}!{get_column_letter(j)}{i}: '
+                                      'ненулевое или нечитаемое значение')
+    finally:
+        wb.close()
+
+
+def _checked_skip(rep, stem, current, annual):
+    label = clinic_label(rep, stem, current, annual)
+    book = current.get(stem) or annual[stem]
+    missing = 'годовая' if stem in current else 'текущая'
+    try:
+        _check_zero_book(book)
+    except Exception as exc:
+        raise InvalidForm(f'Горпол, {stem}: пропуск запрещён. '
+                          f'{book.period} форма, {book.edition}: {exc}') from exc
+    return label, missing
+
+
+def clinic_candidates(profile, current_folder, yearly_folder, yearly_profile):
+    """После конвертации проверяем кандидатов до показа диалога."""
+    from converter import source_files
+
+    def stems(folder):
+        return {os.path.splitext(f)[0] for f in source_files(folder)}
+
+    diff = stems(current_folder) ^ stems(yearly_folder)
+    if not diff.intersection(_CLINICS):
+        return {}
+    current = _books(current_folder, profile, 'текущая', None, print)
+    annual = _books(yearly_folder, yearly_profile or profile, 'годовая', None, print)
+    return {stem: _checked_skip(profile['отчёты']['горпол'], stem, current, annual)
+            for stem in _CLINICS if stem in diff}
+
+
 def control_rows(profile, keys, current_folder, yearly_folder, yearly_profile,
-                 *, year=None, log=print):
+                 *, year=None, log=print, skip_clinics=frozenset()):
     """Проверить обе папки до рендера и получить независимые контрольные числа."""
     from .pipeline import report_needs_yearly
+    if skip_clinics and ('горпол' not in keys or not report_needs_yearly(profile, 'горпол')):
+        raise InvalidForm('Пропуск поликлиник разрешён только для Горпол')
     current = _books(current_folder, profile, 'текущая', year, log)
     annual = {}
     if any(report_needs_yearly(profile, k) for k in keys):
@@ -143,6 +227,16 @@ def control_rows(profile, keys, current_folder, yearly_folder, yearly_profile,
                 raise InvalidForm('Для суммы по Пензе нет МО: ' + ', '.join(sorted(missing)))
         if report_needs_yearly(profile, key):
             others = _labels(rep, annual)
+            if key == 'горпол' and skip_clinics:
+                for stem in sorted(skip_clinics):
+                    label, missing = _checked_skip(rep, stem, current, annual)
+                    labels.pop(stem, None)
+                    others.pop(stem, None)
+                    log(f'[ИСКЛЮЧЕНИЕ] Горпол, {stem}: отсутствует {missing} форма. '
+                        'Нулевая строка по явному исключению, данных за этот период нет.')
+                    yield key, label, dict.fromkeys(_CITY_COLUMNS, 0)
+                if not labels and not others:
+                    raise InvalidForm('Горпол: не осталось пар поликлиник')
             if labels.keys() != others.keys():
                 diff = ', '.join(sorted(labels.keys() ^ others.keys()))
                 raise InvalidForm(f'«{key}»: нет пары текущая/годовая для МО {diff}')
@@ -154,9 +248,10 @@ def control_rows(profile, keys, current_folder, yearly_folder, yearly_profile,
             yield key, label, values
 
 
-def verify_cells(profile, key, path, current, yearly, yearly_profile):
+def verify_cells(profile, key, path, current, yearly, yearly_profile, *, skip_clinics=frozenset()):
     """Сверить написанные числа независимо от эталона, построенного генератором."""
-    expected = control_rows(profile, [key], current, yearly, yearly_profile)
+    expected = control_rows(profile, [key], current, yearly, yearly_profile,
+                            log=lambda *_: None, skip_clinics=skip_clinics)
     wb = load_workbook(path, read_only=True, data_only=False)
     issues = []
     try:

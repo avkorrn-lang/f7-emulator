@@ -133,7 +133,7 @@ def _input_error(period, profile, fname, error):
 
 def collect_table_rows(profile, report_key, current_folder, yearly_folder=None,
                        log=print, quiet=False, *, yearly_profile=None,
-                       source_factory=SourceFile):
+                       source_factory=SourceFile, skip_clinics=frozenset()):
     """Пары файлов связываются по идентификатору МО до вычисления сумм."""
     rep = profile['отчёты'][report_key]
     order = rep['районы']['порядок']
@@ -170,6 +170,18 @@ def collect_table_rows(profile, report_key, current_folder, yearly_folder=None,
         raise FormMismatch(f'Нет подходящих текущих МО для отчёта «{report_key}»')
     if yearly_fields:
         annual, _ = collect(yearly_folder, yearly_fields, yearly_profile or profile, 'годовая')
+        if report_key == 'горпол' and skip_clinics:
+            from .controls import clinic_label
+            for stem in sorted(skip_clinics):
+                clinic_label(rep, stem, current, annual)
+                raw = current.get(stem) or annual[stem]
+                for field, value in raw.items():
+                    if field != 'район' and value != 0:
+                        raise FormMismatch(f'Горпол, {stem}: поле «{field}» не равно нулю')
+                current.pop(stem, None)
+                annual.pop(stem, None)
+            if not current and not annual:
+                raise FormMismatch('Горпол: не осталось пар поликлиник')
         _paired(current.keys(), annual.keys())
         for key, row in current.items():
             row.update(annual[key])

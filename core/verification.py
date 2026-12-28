@@ -376,27 +376,29 @@ def verify_zab_report(profile, report_key, report_path, ref_form_data,
 # ============ dispatcher ============
 
 def verify_report(profile, report_key, report_path, month, year, base_dir,
-                  current_folder, yearly_folder, log=print, *, yearly_profile=None):
+                  current_folder, yearly_folder, log=print, *, yearly_profile=None,
+                  skip_clinics=frozenset()):
     """Сверяем отдельно исходные ячейки, затем все поля, формулы и оформление."""
     from .controls import verify_cells
     try:
         issues = verify_cells(profile, report_key, report_path, current_folder,
-                              yearly_folder, yearly_profile)
+                              yearly_folder, yearly_profile, skip_clinics=skip_clinics)
     except Exception as exc:
         return [f'Независимая проверка исходных ячеек не выполнена: {exc}']
     return issues + _verify_render(profile, report_key, report_path, month, year, base_dir,
-                                   current_folder, yearly_folder, log, yearly_profile)
+                                   current_folder, yearly_folder, log, yearly_profile, skip_clinics)
 
 
 def _verify_render(profile, report_key, report_path, month, year, base_dir,
-                   current_folder, yearly_folder, log, yearly_profile):
+                   current_folder, yearly_folder, log, yearly_profile, skip_clinics):
     rep = profile['отчёты'][report_key]
     rtype = rep.get('тип', 'таблица')
     try:
         if rtype == 'таблица':
             ref_rows, _sk = collect_table_rows(
                 profile, report_key, current_folder, yearly_folder,
-                log=lambda *a: None, quiet=True, yearly_profile=yearly_profile)
+                log=lambda *a: None, quiet=True, yearly_profile=yearly_profile,
+                skip_clinics=skip_clinics)
             return verify_table_report(profile, report_key, report_path,
                                        ref_rows, month, year, log=log)
         if rtype == 'свод':

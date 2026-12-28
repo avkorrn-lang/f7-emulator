@@ -28,7 +28,7 @@ import threading
 import traceback
 
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 from core.paths import app_dir
 BASE_DIR = app_dir(__file__)
@@ -74,6 +74,39 @@ def save_settings(cfg):
             json.dump(cfg, fh, ensure_ascii=False, indent=1)
     except OSError:
         pass
+
+
+class ClinicDialog(simpledialog.Dialog):
+    def __init__(self, root, label, missing):
+        self.description = (
+            f'Горпол • {label}\nОтсутствует {missing} форма. '
+            'В имеющейся форме проверены нулевые показатели.\n\n'
+            'Оставить строку с нулями только на этот запуск? '
+            'Это исключение будет записано в журнал. '
+            'Нули не подтверждают данные отсутствующего периода.')
+        super().__init__(root, 'Нет пары форм')
+
+    def body(self, master):
+        ttk.Label(master, text=self.description, wraplength=440, padding=14).pack()
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self, padding=10)
+        buttons.pack()
+        ttk.Button(buttons, text='Пропустить', command=self.ok).pack(side='left', padx=8)
+        cancel = ttk.Button(buttons, text='Отмена', command=self.cancel)
+        cancel.pack(side='left', padx=8)
+        self.initial_focus = cancel
+        self.bind('<Escape>', self.cancel)
+
+    def apply(self):
+        self.result = True
+
+
+def _exception_note(approved):
+    if not approved:
+        return ''
+    return ('\n\nГорпол • Нулевая строка по явному исключению для каждой МО из списка\n'
+            + ', '.join(sorted(approved)) + '\nДанных за один из периодов нет.')
 
 
 class App:
@@ -503,6 +536,22 @@ class App:
                 return None
         return selected, current, needs_yearly
 
+    def _approve_clinics(self, selected, current, yearly):
+        if 'горпол' not in selected:
+            return frozenset()
+        from core.controls import clinic_candidates
+        try:
+            options = clinic_candidates(self.profile, current, yearly, self.yearly_profile)
+            for stem, (label, missing) in options.items():
+                if not ClinicDialog(self.root, label, missing).result:
+                    raise ValueError(f'Горпол, {stem}: нет пары текущая/годовая. '
+                                     'Пропуск отменён, операция остановлена.')
+            return frozenset(options)
+        except Exception as exc:
+            self.log('[ПРЕРВАНО] ' + str(exc))
+            messagebox.showerror('Проверка не пройдена', str(exc), parent=self.root)
+            return None
+
     def _generate(self):
         checked = self._validate_selection()
         if checked is None:
@@ -535,17 +584,22 @@ class App:
         self.log('Вывод:     %s' % out_dir)
 
         profile, annual = self.profile, self.yearly_profile
+        approved = self._approve_clinics(selected, converted_current, converted_yearly)
+        if approved is None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
 
         def job():
             return pipeline.run_pipeline(
                 profile, selected, BASE_DIR, converted_current,
                 converted_yearly, month, year, out_dir, strict=True,
-                log=self.log, yearly_profile=annual)
+                log=self.log, yearly_profile=annual,
+                skip_clinics=approved)
 
         self._start_worker(job, temp_dir, lambda res: self._done_generate(
-            res, out_dir))
+            res, out_dir, approved))
 
-    def _done_generate(self, result, out_dir):
+    def _done_generate(self, result, out_dir, approved):
         for rk, res in result['results'].items():
             if res.error:
                 self.log('[ОШИБКА] %s: %s' % (rk, res.error))
@@ -561,7 +615,7 @@ class App:
         if result['verdict'] == 'ПРОЙДЕНА':
             messagebox.showinfo(
                 'Готово', 'Все отчёты сгенерированы и прошли проверку.\n\n'
-                'Папка: %s' % out_dir)
+                'Папка: %s' % out_dir + _exception_note(approved))
         elif result['verdict'] == 'ПРЕРВАНО':
             messagebox.showwarning(
                 'Генерация прервана',
@@ -609,23 +663,29 @@ class App:
                  % (self.edition_name.get(), month, year, out_dir))
 
         profile, annual = self.profile, self.yearly_profile
+        approved = self._approve_clinics(selected, converted_current, converted_yearly)
+        if approved is None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
 
         def job():
             return pipeline.verify_existing(
                 profile, selected, BASE_DIR, converted_current,
-                converted_yearly, month, year, out_dir, log=self.log, yearly_profile=annual)
+                converted_yearly, month, year, out_dir, log=self.log, yearly_profile=annual,
+                skip_clinics=approved)
 
-        self._start_worker(job, temp_dir, self._done_verify)
+        self._start_worker(job, temp_dir, lambda res: self._done_verify(res, approved))
 
     def _report_filename(self, rk, month, year):
         from core.reporter_table import _subst
         return _subst(self.profile['отчёты'][rk]['файл'], month, year)
 
-    def _done_verify(self, result):
+    def _done_verify(self, result, approved):
         self.log('ИТОГ: %s' % result['verdict'])
         if result['verdict'] == 'ПРОЙДЕНА':
             messagebox.showinfo('Проверка пройдена',
-                                'Выбранные отчёты совпали с исходными ячейками и эталоном.')
+                                'Выбранные отчёты совпали с исходными ячейками и эталоном.'
+                                + _exception_note(approved))
         else:
             messagebox.showwarning(
                 'Проверка не пройдена',

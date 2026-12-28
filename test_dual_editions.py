@@ -331,5 +331,130 @@ class DualEditions(unittest.TestCase):
             server.EMU.conv.cleanup()
 
 
+class ClinicException(unittest.TestCase):
+    approved = frozenset({'Поликлиника_10'})
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.cur, self.yr, self.out = [self.tmp / name for name in ('cur', 'yr', 'out')]
+        self.logs = []
+        for folder in (self.cur, self.yr):
+            folder.mkdir()
+            self.form(folder, 13, zero=False)
+
+    def form(self, folder, number=10, zero=True, damage=None):
+        wb = make_workbook([120, 15, 20, 19, 7, 13], [97, 9, 201, 107], 5,
+                           modern=folder == self.cur, label=f'Поликлиника № {number}')
+        if zero:
+            for sheet in wb:
+                for values in sheet:
+                    for cell in values:
+                        if isinstance(cell.value, (int, float)):
+                            cell.value = 0
+        if damage:
+            sheet, coord, value = damage
+            wb[sheet][coord] = value
+        path = folder / f'Поликлиника_{number}.xlsx'
+        wb.save(path)
+        return path
+
+    def execute(self, approved=frozenset(), verify=False, keys=('горпол',)):
+        action = pipeline.verify_existing if verify else pipeline.run_pipeline
+        return action(profile(NEW), keys, ROOT, self.cur, self.yr, 6, 2026, self.out,
+                      yearly_profile=profile(OLD), log=self.logs.append, skip_clinics=approved)
+
+    def values(self):
+        book = openpyxl.load_workbook(report(self.out, 'горпол'))
+        try:
+            return list(book.active.values)
+        finally:
+            book.close()
+
+    def test_zero_pair_and_reverification(self):
+        from core.controls import clinic_candidates
+        self.form(self.cur)
+        annual = self.form(self.yr)
+        self.assertEqual(self.execute()['verdict'], 'ПРОЙДЕНА', self.logs)
+        baseline = self.values()
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРЕРВАНО')
+        annual.unlink()
+        self.assertIn('нет пары', str(self.execute()['sanity_issues']))
+        self.assertEqual(clinic_candidates(profile(NEW), self.cur, self.yr, profile(OLD)),
+                         {'Поликлиника_10': ('Поликлиника №10', 'годовая')})
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРОЙДЕНА', self.logs)
+        self.assertTrue(any('ИСКЛЮЧЕНИЕ' in m and 'Поликлиника_10' in m for m in self.logs))
+        self.assertEqual(self.values(), baseline)  # все строки, формулы и сумма
+        zero = row(self.out, 'горпол', 'Поликлиника №10')
+        self.assertEqual([zero[j-1] for j in (2, 4, 5, 7, 8, 10, 11, 12, 14, 15, 17)], [0]*11)
+        for label in ('Поликлиника №13', 'ГБУЗ "Городская поликлиника"'):
+            values = row(self.out, 'горпол', label)
+            self.assertEqual((values[3], values[4], values[9]), (9, 97, 120))
+        self.assertEqual(self.execute(verify=True)['verdict'], 'НЕ ПРОЙДЕНА')
+        self.assertEqual(self.execute(self.approved, verify=True)['verdict'], 'ПРОЙДЕНА')
+        self.assertEqual(self.execute()['verdict'], 'ПРЕРВАНО')
+        path = report(self.out, 'горпол')
+        wb = openpyxl.load_workbook(path)
+        next(r for r in wb.active.rows if r[0].value == zero[0])[4].value = 1
+        wb.save(path)
+        issues = self.execute(self.approved, verify=True)['results']['горпол']
+        self.assertTrue(any('Контроль по ячейкам' in m and '№10' in m for m in issues), issues)
+
+    def test_full_city_total(self):
+        for n in range(1, 15):
+            if n != 10:
+                for folder in (self.cur, self.yr):
+                    self.form(folder, n, zero=False)
+        self.form(self.cur)
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРОЙДЕНА', self.logs)
+        total = row(self.out, 'горпол', 'ГБУЗ "Городская поликлиника"')
+        self.assertEqual((total[3], total[4], total[9]), (13*9, 13*97, 13*120))
+        self.assertEqual(row(self.out, 'горпол', 'Поликлиника №10')[9], 0)
+
+    def test_invalid_or_nonzero(self):
+        for damage in [('2100', 'G4', 1), ('2100', 'G5', 7), ('2200', 'D4', 9),
+                       ('2200', 'E3', None), ('2100', 'E4', 'ошибка'),
+                       ('2000', 'E4', 2), ('2120', 'A3', -1), ('2200', 'C3', 'C00-96'),
+                       ('2200', 'G4', '=0'), ('Параметры', 'B3', 'Поликлиника № 11')]:
+            with self.subTest(damage=damage):
+                path = self.form(self.cur, damage=damage)
+                result = self.execute(self.approved)
+                self.assertEqual(result['verdict'], 'ПРЕРВАНО', self.logs)
+                self.assertIn('Поликлиника_10', str(result['sanity_issues']))
+        path.write_bytes(b'broken')
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРЕРВАНО')
+        self.assertFalse(report(self.out, 'горпол').exists())
+
+    def test_scope_and_reverse_direction(self):
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРЕРВАНО')  # нет обоих
+        self.form(self.yr)
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРОЙДЕНА', self.logs)
+        self.assertEqual(self.execute(self.approved, keys=['дд'])['verdict'], 'ПРЕРВАНО')
+        self.form(self.yr, damage=('2100', 'E5', 1))
+        self.assertEqual(self.execute(self.approved)['verdict'], 'ПРЕРВАНО')
+        self.form(self.yr)
+        self.form(self.cur, 11)
+        self.assertIn('Поликлиника_11', str(self.execute(self.approved)['sanity_issues']))
+        self.assertEqual(self.execute(self.approved | {'Поликлиника_11'})['verdict'], 'ПРОЙДЕНА')
+        self.assertEqual(self.execute({'Пенза'})['verdict'], 'ПРЕРВАНО')
+
+    def test_gui_approval_is_local(self):
+        import runpy
+        from types import SimpleNamespace
+        module = runpy.run_path(str(ROOT / 'main.pyw'))
+        approve = module['App']._approve_clinics
+        app = SimpleNamespace(profile=profile(NEW), yearly_profile=profile(OLD),
+                              log=self.logs.append, root=None)
+        self.form(self.cur)
+        with patch.dict(approve.__globals__, ClinicDialog=lambda *args: SimpleNamespace(
+                result=next(answers))), patch.object(module['messagebox'], 'showerror') as error:
+            answers = iter((True, None))
+            self.assertEqual(approve(app, ['горпол'], self.cur, self.yr), self.approved)
+            self.assertIsNone(approve(app, ['горпол'], self.cur, self.yr))
+            error.assert_called_once()
+            self.assertEqual(approve(app, ['ол'], self.cur, self.yr), frozenset())
+
+
 if __name__ == '__main__':
     unittest.main()
