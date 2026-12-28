@@ -1,0 +1,4 @@
+interface:
+  display_name: "Независимая проверка Excel"
+  short_description: "Пересчёт отчётов и протокол независимой приёмки"
+  default_prompt: "Используй $independent-excel-audit для независимой проверки отчётов по исходным файлам."
